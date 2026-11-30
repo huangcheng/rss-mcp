@@ -40,6 +40,7 @@ _SUBSCRIPTION_COLUMNS = (
     "ttl",
     "skip_hours",
     "skip_days",
+    "last_item_count",
 )
 
 _ENTRY_COLUMNS = (

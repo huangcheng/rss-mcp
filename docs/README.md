@@ -18,7 +18,7 @@ uvx rss-mcp-server
 
 # 远程 HTTP（单 token 保护）
 docker run -d --name rss-mcp -p 127.0.0.1:8000:8000 \
-  -e RSS_MCP_AUTH_TOKEN=<bearer> -v rss-data:/data rss-mcp-server:0.5.1
+  -e RSS_MCP_AUTH_TOKEN=<bearer> -v rss-data:/data rss-mcp-server:0.7.0
 ```
 
 然后在宿主里连上 `http://127.0.0.1:8000/mcp`（`Authorization: Bearer <bearer>`），先调

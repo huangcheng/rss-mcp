@@ -174,3 +174,19 @@ async def test_metrics_route_requires_its_own_token(tmp_path):
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/plain; version=0.0.4")
     assert "rss_mcp_up 1" in response.text
+
+
+def test_metrics_escapes_host_label(tmp_path):
+    settings = _settings(tmp_path)
+    conn, store = _open(settings)
+    conn.execute(
+        "INSERT INTO subscriptions (url, created_at, failure_count, last_error)"
+        " VALUES (?, ?, ?, ?)",
+        ('not-a-url"\nrss_mcp_injected 9', "2026-01-01T00:00:00Z", 2, "boom"),
+    )
+    conn.commit()
+    body = render_metrics(settings, store)
+    conn.close()
+
+    assert "\nrss_mcp_injected 9" not in body
+    assert 'host="not-a-url\\"\\nrss_mcp_injected 9"' in body

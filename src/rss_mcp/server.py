@@ -477,8 +477,18 @@ def _remediation_hint(sub: Subscription) -> str | None:
             "or remove_subscription"
         )
     if error.startswith(("http 404", "http 410")):
-        return "feed URL is gone; remove_subscription then add_subscription with the new url"
+        return (
+            "feed URL is gone; update_subscription(url=...) to move it, "
+            "or remove_subscription then add_subscription with the new url"
+        )
     return "transient source error; retry with fetch_feed(subscription_id)"
+
+
+def _encode_utf8(value: str) -> bytes | None:
+    try:
+        return value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
 
 
 class _StaticTokenVerifier:
@@ -488,9 +498,13 @@ class _StaticTokenVerifier:
         self._tokens = tokens
 
     async def verify_token(self, token: str) -> AccessToken | None:
+        presented = _encode_utf8(token)
+        if presented is None:
+            return None
         for known in self._tokens:
-            if secrets.compare_digest(token, known):
-                fingerprint = hashlib.sha256(token.encode()).hexdigest()[:12]
+            known_bytes = _encode_utf8(known)
+            if known_bytes is not None and secrets.compare_digest(presented, known_bytes):
+                fingerprint = hashlib.sha256(presented).hexdigest()[:12]
                 return AccessToken(token=token, client_id=f"rss-mcp-{fingerprint}", scopes=[])
         return None
 
@@ -525,23 +539,51 @@ class _RequestLogContext:
 
 
 class _RateLimitMiddleware:
-    """Sliding-window per-client request cap; keys on bearer token or client IP."""
+    """Sliding-window per-client request cap; keys on recognized bearer token or client IP."""
 
-    def __init__(self, app: Any, per_minute: int) -> None:
+    _MAX_BUCKETS = 4096
+
+    def __init__(self, app: Any, per_minute: int, *, valid_tokens: list[str] | tuple[str, ...] = ()) -> None:
         self._app = app
         self._per_minute = per_minute
+        self._valid_tokens = [tok.encode("utf-8") for tok in valid_tokens if tok]
         self._hits: dict[str, deque[float]] = {}
+
+    def _bucket_key(self, scope: Any) -> str:
+        if self._valid_tokens:
+            for header_name, header_val in scope.get("headers") or ():
+                if header_name.lower() == b"authorization":
+                    scheme, _, presented = header_val.partition(b" ")
+                    candidate = presented.strip()
+                    if scheme.lower() == b"bearer" and candidate:
+                        for known in self._valid_tokens:
+                            if secrets.compare_digest(candidate, known):
+                                return "tok:" + hashlib.sha256(candidate).hexdigest()[:16]
+                    break
+        client = scope.get("client") or ("unknown", 0)
+        return "ip:" + hashlib.sha256(str(client[0]).encode("utf-8")).hexdigest()[:16]
+
+    def _evict_stale(self, now: float) -> None:
+        cutoff = now - 60
+        stale = [k for k, q in self._hits.items() if not q or q[-1] <= cutoff]
+        for k in stale:
+            del self._hits[k]
+        while len(self._hits) >= self._MAX_BUCKETS:
+            oldest_key = next(iter(self._hits))
+            del self._hits[oldest_key]
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if scope["type"] != "http" or self._per_minute <= 0:
             await self._app(scope, receive, send)
             return
-        headers = dict(scope.get("headers") or [])
-        client = scope.get("client") or ("unknown", 0)
-        key_source = headers.get(b"authorization") or str(client[0]).encode()
-        key = hashlib.sha256(key_source).hexdigest()[:16]
+        key = self._bucket_key(scope)
         now = time.monotonic()
-        hits = self._hits.setdefault(key, deque())
+        hits = self._hits.get(key)
+        if hits is None:
+            if len(self._hits) >= 256:
+                self._evict_stale(now)
+            hits = deque()
+            self._hits[key] = hits
         while hits and hits[0] <= now - 60:
             hits.popleft()
         if len(hits) >= self._per_minute:
@@ -596,7 +638,12 @@ def build_http_app(
     app.state.settings = settings
     app.add_route("/healthz", _healthz, methods=["GET"])
     app.add_route("/metrics", _metrics_endpoint, methods=["GET"])
-    return _RequestLogContext(_RateLimitMiddleware(app, settings.rate_limit_per_minute))
+    rate_tokens = settings.tokens()
+    if settings.metrics_token:
+        rate_tokens.append(settings.metrics_token)
+    return _RequestLogContext(
+        _RateLimitMiddleware(app, settings.rate_limit_per_minute, valid_tokens=rate_tokens)
+    )
 
 
 async def _assemble_digest(
@@ -810,17 +857,20 @@ def create_server(settings: Settings | None = None) -> MCPServer:
         """Add a feed by URL. Repeating a URL returns the existing subscription. Optional per-feed user_agent/headers override the defaults. include_keywords/exclude_keywords hide entries whose title or summary does not match (or does match, case-insensitive substring); muted keeps the feed fetched but hides it from aggregate views. fetch_interval (seconds, max 2147483647) sets a per-feed minimum between refreshes; when unset or 0 the feed's RSS ttl applies, else the global cadence."""
         app = _app(ctx)
         _validate_fetch_interval(fetch_interval)
-        sub = app.store.add_subscription(
-            url,
-            title=title,
-            tags=tags,
-            user_agent=user_agent,
-            headers=headers,
-            muted=muted,
-            include_keywords=include_keywords,
-            exclude_keywords=exclude_keywords,
-            fetch_interval=fetch_interval,
-        )
+        try:
+            sub = app.store.add_subscription(
+                url,
+                title=title,
+                tags=tags,
+                user_agent=user_agent,
+                headers=headers,
+                muted=muted,
+                include_keywords=include_keywords,
+                exclude_keywords=exclude_keywords,
+                fetch_interval=fetch_interval,
+            )
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
         await _notify(app, _SUBSCRIPTIONS_URI)
         return asdict(sub)
 
@@ -929,7 +979,7 @@ def create_server(settings: Settings | None = None) -> MCPServer:
         starred: bool | None = None,
         *, ctx: Context,
     ) -> dict[str, Any]:
-        """List cached entries (bodies omitted). Cross-feed duplicates are hidden unless include_duplicates is set. Filter by tag or starred state. since/before accept ISO 8601 timestamps. Limit falls back to the server default and is clamped."""
+        """List cached entries (bodies omitted). Cross-feed duplicates are hidden unless include_duplicates is set. Filter by tag or starred state. since accepts an ISO 8601 timestamp. Limit falls back to the server default and is clamped."""
         app = _app(ctx)
         if since is not None:
             since = _normalize_iso_timestamp(since, param="since")
@@ -1085,7 +1135,11 @@ def create_server(settings: Settings | None = None) -> MCPServer:
         added = 0
         skipped = 0
         for url, title, tags in feeds:
-            sub = app.store.add_subscription(url, title=title, tags=tags or None)
+            try:
+                sub = app.store.add_subscription(url, title=title, tags=tags or None)
+            except ValueError:
+                skipped += 1
+                continue
             if sub.id in known:
                 skipped += 1
             else:
@@ -1305,10 +1359,11 @@ def render_digest(payload: dict[str, Any]) -> str:
         for entry in items:
             age = _age_label(entry.get("published_at"))
             suffix = f" · {age}" if age else ""
+            entry_title = (entry.get("title") or "").strip() or entry.get("url") or "(untitled)"
             if entry.get("url"):
-                lines.append(f"- [{entry['title']}]({entry['url']}){suffix}")
+                lines.append(f"- [{entry_title}]({entry['url']}){suffix}")
             else:
-                lines.append(f"- {entry['title']}{suffix}")
+                lines.append(f"- {entry_title}{suffix}")
             summary = (entry.get("summary") or "").strip().replace("\n", " ")
             if summary:
                 lines.append(f"  {summary[:160]}")
@@ -1365,7 +1420,7 @@ def main(argv: list[str] | None = None) -> None:
         conn = connect_db(settings)
         try:
             init_db(conn)
-            payload = status_payload(settings, Store(conn))
+            payload = status_payload(settings, Store(conn, maintain=False))
         finally:
             conn.close()
         print(json.dumps(payload, indent=2, ensure_ascii=False))

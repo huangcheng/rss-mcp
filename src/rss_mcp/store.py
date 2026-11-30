@@ -8,6 +8,7 @@ from typing import Any
 from rss_mcp.canon import canonical_key
 from rss_mcp.dialect import dialect_for
 from rss_mcp.models import Entry, EntryInput, Subscription
+from rss_mcp.url_guard import validate_http_url
 
 _ENTRY_LIMIT_MAX = 100
 _DEDUP_WINDOW_DAYS = 30
@@ -464,7 +465,7 @@ class Store:
         exclude_keywords: list[str] | None = None,
         fetch_interval: int | None = None,
     ) -> Subscription:
-        normalized = url.strip()
+        normalized = validate_http_url(url, allow_private=True)
         self._conn.execute(
             f"""INSERT {self._dialect.insert_ignore} INTO subscriptions
                    (url, title, tags, created_at, user_agent, headers,
@@ -533,10 +534,9 @@ class Store:
     ) -> bool:
         assignments: list[str] = []
         params: list[object] = []
+        reset_health = False
         if url is not None:
-            normalized = _normalized_url(url)
-            if normalized is None:
-                raise ValueError("url must not be empty")
+            normalized = validate_http_url(url, allow_private=True)
             current = self._conn.execute(
                 "SELECT url FROM subscriptions WHERE id = ?",
                 (subscription_id,),
@@ -552,13 +552,12 @@ class Store:
                 params.append(normalized)
                 # Validators, feed hints and failure state belong to the old
                 # URL; clearing them makes the next refresh a clean full fetch.
+                reset_health = True
                 assignments.extend(
                     [
                         "etag = NULL",
                         "last_modified = NULL",
                         "last_fetched_at = NULL",
-                        "last_error = NULL",
-                        "failure_count = 0",
                         "ttl = NULL",
                         "skip_hours = NULL",
                         "skip_days = NULL",
@@ -581,8 +580,10 @@ class Store:
             assignments.append("disabled = ?")
             params.append(int(disabled))
             if not disabled:
-                assignments.append("failure_count = 0")
-                assignments.append("last_error = NULL")
+                reset_health = True
+        if reset_health:
+            assignments.append("failure_count = 0")
+            assignments.append("last_error = NULL")
         if muted is not None:
             assignments.append("muted = ?")
             params.append(int(muted))
@@ -598,11 +599,14 @@ class Store:
         if not assignments:
             return False
         params.append(subscription_id)
-        cursor = self._conn.execute(
-            f"UPDATE subscriptions SET {', '.join(assignments)} WHERE id = ?",
-            params,
-        )
-        self._conn.commit()
+        try:
+            cursor = self._conn.execute(
+                f"UPDATE subscriptions SET {', '.join(assignments)} WHERE id = ?",
+                params,
+            )
+            self._conn.commit()
+        except self._dialect.integrity_errors as exc:
+            raise ValueError(f"url already subscribed: {url.strip()}") from exc
         rules_changed = include_keywords is not None or exclude_keywords is not None
         if cursor.rowcount > 0 and rules_changed:
             self.reevaluate_filters(subscription_id)
@@ -808,7 +812,10 @@ class Store:
                        fetched_at = excluded.fetched_at,
                        enclosures = COALESCE(excluded.enclosures, entries.enclosures),
                        canonical_url = excluded.canonical_url,
-                       duplicate_of = COALESCE(excluded.duplicate_of, entries.duplicate_of),
+                       duplicate_of = CASE
+                           WHEN entries.canonical_url {neq} excluded.canonical_url THEN excluded.duplicate_of
+                           ELSE COALESCE(excluded.duplicate_of, entries.duplicate_of)
+                       END,
                        filtered = excluded.filtered
                    WHERE entries.url {neq} excluded.url
                       OR entries.title {neq} excluded.title
@@ -907,7 +914,7 @@ class Store:
         if unread_only:
             clauses.append("es.read_at IS NULL")
         if since is not None:
-            clauses.append("e.published_at >= ?")
+            clauses.append("COALESCE(e.published_at, e.fetched_at) >= ?")
             params.append(since)
         if hide_delivered_since is not None:
             # Filter in SQL, not after the LIMIT: skipping delivered rows in
@@ -998,7 +1005,7 @@ class Store:
             extra_clauses.append(self._tag_exists_clause())
             extra_params.append(tag)
         if since is not None:
-            extra_clauses.append("e.published_at >= ?")
+            extra_clauses.append("COALESCE(e.published_at, e.fetched_at) >= ?")
             extra_params.append(since)
         if unread_only:
             extra_clauses.append("es.read_at IS NULL")

@@ -483,3 +483,10 @@ def test_set_starred_skips_unknown_and_noop(store: Store) -> None:
     assert store.set_starred([entry.id], True) == 0
     assert store.set_starred([entry.id], False) == 1
     assert store.get_entry(entry.id).starred is False
+
+
+def test_since_includes_undated_entries_by_fetched_at(store: Store) -> None:
+    sub = store.add_subscription("https://example.com/undated.xml")
+    store.upsert_entries(sub.id, [EntryInput(guid="u1", title="Undated zephyr", content="zephyr")])
+    assert [e.guid for e in store.list_entries(since="2020-01-01T00:00:00Z")] == ["u1"]
+    assert [e.guid for e in store.search_entries("zephyr", since="2020-01-01T00:00:00Z")] == ["u1"]

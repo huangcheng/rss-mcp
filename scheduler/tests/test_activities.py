@@ -128,3 +128,26 @@ async def test_tool_error_is_non_retryable(monkeypatch):
         await McpActivities(_settings()).fetch_feed(99)
     assert exc.value.non_retryable is True
     assert "subscription not found" in str(exc.value)
+
+
+@pytest.mark.asyncio
+async def test_fetch_feed_auto_disabled_is_non_retryable(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _tool_response(
+            {
+                "results": [
+                    {
+                        "subscription_id": 7,
+                        "status": "error",
+                        "upserted": 0,
+                        "error": "HTTP 404",
+                        "disabled": True,
+                    }
+                ]
+            }
+        )
+
+    _install(monkeypatch, handler)
+    with pytest.raises(ApplicationError) as exc:
+        await McpActivities(_settings()).fetch_feed(7)
+    assert exc.value.non_retryable is True

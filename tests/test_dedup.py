@@ -357,3 +357,17 @@ def test_refetch_flipping_a_keepers_filter_releases_duplicates(store):
     visible = store.list_entries(limit=10)
     assert len(visible) == 1
     assert visible[0].subscription_id in (a.id, b.id)
+
+
+def test_reupsert_changed_url_to_unique_clears_stale_duplicate_of(store):
+    a = store.add_subscription("https://a.example/feed.xml")
+    b = store.add_subscription("https://b.example/feed.xml")
+    store.upsert_entries(a.id, [EntryInput(guid="a1", url="https://x.example/shared", title="S")])
+    store.upsert_entries(b.id, [EntryInput(guid="b1", url="https://x.example/shared", title="S")])
+    assert len(store.list_entries(limit=10)) == 1
+
+    store.upsert_entries(b.id, [EntryInput(guid="b1", url="https://x.example/unique", title="Unique")])
+    visible = store.list_entries(limit=10)
+    assert {e.guid for e in visible} == {"a1", "b1"}
+    b1 = next(e for e in visible if e.guid == "b1")
+    assert b1.duplicate_of is None

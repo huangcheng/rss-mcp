@@ -1,7 +1,11 @@
+.agents/
+.claude/
 .superpowers/
 docs/superpowers/
 .worktrees/
 .qwen/
+.zcode/
+skills-lock.json
 __pycache__/
 *.py[cod]
 .pytest_cache/

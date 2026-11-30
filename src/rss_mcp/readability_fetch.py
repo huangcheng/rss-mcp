@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import asyncio
 import re
+from urllib.parse import urljoin
 
 import httpx
 from lxml import html as lxml_html
 from readability import Document
+
+from rss_mcp.url_guard import MAX_REDIRECTS, ensure_safe_target, validate_http_url
 
 MAX_ARTICLE_BYTES = 5 * 1024 * 1024
 _WHITESPACE = re.compile(r"[^\S\n]+")
@@ -110,6 +114,11 @@ def _plain_text(summary_html: str) -> str | None:
     return cleaned or None
 
 
+def _extract_sync(body: bytes, url: str) -> str | None:
+    summary = Document(body, url=url).summary()
+    return _plain_text(summary)
+
+
 async def fetch_article_text(
     url: str,
     *,
@@ -117,21 +126,35 @@ async def fetch_article_text(
     timeout: float = 30.0,
 ) -> str | None:
     try:
+        current = validate_http_url(url, allow_private=False)
         async with httpx.AsyncClient(
             timeout=timeout,
-            follow_redirects=True,
+            follow_redirects=False,
             headers={"User-Agent": user_agent},
         ) as client:
-            async with client.stream("GET", url) as response:
-                if response.status_code != 200 or not _allows_extract(response):
-                    return None
-                body = await _read_limited(response)
-    except (httpx.HTTPError, httpx.InvalidURL, UnicodeEncodeError):
+            body: bytes | None = None
+            final_url = current
+            for _ in range(MAX_REDIRECTS + 1):
+                current = await ensure_safe_target(client, current, allow_private=False)
+                async with client.stream("GET", current, follow_redirects=False) as response:
+                    if response.is_redirect:
+                        location = response.headers.get("location")
+                        if not location:
+                            return None
+                        current = urljoin(str(response.url), location)
+                        continue
+                    if response.status_code != 200 or not _allows_extract(response):
+                        return None
+                    body = await _read_limited(response)
+                    final_url = str(response.url)
+                    break
+            else:
+                return None
+    except (httpx.HTTPError, httpx.InvalidURL, UnicodeEncodeError, ValueError):
         return None
     if not body or not body.strip() or not _looks_textual(body):
         return None
     try:
-        summary = Document(body, url=url).summary()
-        return _plain_text(summary)
+        return await asyncio.to_thread(_extract_sync, body, final_url)
     except Exception:
         return None

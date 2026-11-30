@@ -22,7 +22,7 @@
   记为 `filtered=1`，在所有列表/摘要/搜索里都不出现（保留是为了让规则变了能重新判断）。
 - `muted` 的源不参与聚合视图（digest、list_entries 不带 `subscription_id` 时），但按 id 查仍然可见。
 - `fetch_interval` 是每源最短抓取间隔（秒），0/未设表示跟随全局；上限 2147483647。
-- `failing_only=true` 返回 `last_error` 非空的源，并附 `_remediation_hint`（先查 TLS，再按 401/403/404/429/5xx 给建议）。
+- `failing_only=true` 返回 `last_error` 非空或已禁用的源，并附 `remediation`（先查 TLS，再按 401/403、404/410 给建议，其余归为瞬时错误）。
 - `disabled` 的源不会被任何自动流程抓取（Temporal 轮次和进程内循环都会跳过），只有 `fetch_feed(subscription_id=…)`
   这种显式按 id 的调用会抓取并重新启用它 —— 这是刻意的恢复通道。
 

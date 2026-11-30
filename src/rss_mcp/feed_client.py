@@ -14,6 +14,13 @@ import feedparser
 import httpx
 
 from rss_mcp.models import EntryInput
+from rss_mcp.url_guard import (
+    MAX_REDIRECTS,
+    ensure_safe_target,
+    is_public_url,
+    origin_key,
+    validate_http_url,
+)
 
 MAX_FEED_BYTES = 5 * 1024 * 1024
 _READ_CHUNK = 64 * 1024
@@ -21,12 +28,26 @@ _WEEKDAYS = {"Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
 # ttl is stored in a 32-bit INTEGER column and consumed as ttl*60 seconds;
 # keep both inside the bounds enforced for fetch_interval.
 _MAX_TTL_MINUTES = 2_147_483_647 // 60
-_DOCTYPE = re.compile(rb"<!doctype", re.IGNORECASE)
+_DOCTYPE = re.compile(rb"<!(?:doctype|entity)", re.IGNORECASE)
 
 
 def _is_http_url(url: str | None) -> bool:
     # URI schemes are case-insensitive (RFC 3986); compare lowered, store as-is.
     return bool(url) and url.lower().startswith(("http://", "https://"))
+
+
+def _has_doctype(body: bytes) -> bool:
+    if _DOCTYPE.search(body):
+        return True
+    if body.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = body.decode("utf-16", errors="ignore").lower()
+        return "<!doctype" in text or "<!entity" in text
+    if b"\x00" in body[:256]:
+        for enc in ("utf-16-le", "utf-16-be"):
+            text = body.decode(enc, errors="ignore").lower()
+            if "<!doctype" in text or "<!entity" in text:
+                return True
+    return False
 
 
 @dataclass
@@ -65,7 +86,8 @@ def _error(message: str) -> FetchResult:
 
 
 def _published_at(entry: feedparser.FeedParserDict) -> str | None:
-    parsed = entry.get("published_parsed") or entry.get("updated_parsed")
+    # dict.get avoids feedparser's deprecated fallback from published_parsed -> updated_parsed.
+    parsed = dict.get(entry, "published_parsed") or dict.get(entry, "updated_parsed")
     if not parsed:
         return None
     try:
@@ -149,7 +171,7 @@ def _feed_hints(body: bytes) -> tuple[int | None, list[int], list[str]]:
     Bodies with a DTD are skipped: hints never need one, and ET expands
     internal entities (billion-laughs amplification).
     """
-    if _DOCTYPE.search(body):
+    if _has_doctype(body):
         return None, [], []
     try:
         root = ET.fromstring(body)
@@ -233,6 +255,40 @@ async def _read_limited(response: httpx.Response) -> bytes | None:
     return b"".join(chunks)
 
 
+async def _stream_safe_get(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    request_headers: dict[str, str],
+    custom_headers: dict[str, str] | None = None,
+) -> tuple[int, str, str | None, str | None, bytes | None]:
+    """Follow redirects safely, stripping custom headers and blocking private targets cross-origin."""
+    current = validate_http_url(url, allow_private=True)
+    initial_origin = origin_key(current)
+    initial_public = is_public_url(current)
+    for _ in range(MAX_REDIRECTS + 1):
+        same_origin = origin_key(current) == initial_origin
+        allow_private = same_origin or not initial_public
+        await ensure_safe_target(client, current, allow_private=allow_private)
+        hop_headers = dict(request_headers)
+        if same_origin and custom_headers:
+            hop_headers = {**custom_headers, **hop_headers}
+        async with client.stream("GET", current, headers=hop_headers, follow_redirects=False) as response:
+            if response.is_redirect:
+                location = response.headers.get("location")
+                if not location:
+                    return response.status_code, str(response.url), _header(response, "etag"), _header(response, "last-modified"), None
+                current = urljoin(str(response.url), location)
+                continue
+            response_etag = _header(response, "etag")
+            response_modified = _header(response, "last-modified")
+            if response.status_code != 200:
+                return response.status_code, str(response.url), response_etag, response_modified, None
+            body = await _read_limited(response)
+            return response.status_code, str(response.url), response_etag, response_modified, body
+    raise httpx.TooManyRedirects(f"exceeded {MAX_REDIRECTS} redirects")
+
+
 async def fetch_feed(
     url: str,
     *,
@@ -250,34 +306,32 @@ async def fetch_feed(
         request_headers["If-None-Match"] = sent_etag
     if sent_modified is not None:
         request_headers["If-Modified-Since"] = sent_modified
-    client_headers = {"User-Agent": user_agent}
-    if headers:
-        client_headers.update(headers)
     try:
         async with httpx.AsyncClient(
             timeout=timeout,
-            follow_redirects=True,
-            headers=client_headers,
+            follow_redirects=False,
+            headers={"User-Agent": user_agent},
         ) as client:
-            async with client.stream("GET", url, headers=request_headers) as response:
-                response_etag = _header(response, "etag")
-                response_modified = _header(response, "last-modified")
-                if response.status_code == 304:
-                    return FetchResult(
-                        status="not_modified",
-                        entries=[],
-                        etag=response_etag or sent_etag,
-                        last_modified=response_modified or sent_modified,
-                        feed_title=None,
-                        error=None,
-                    )
-                if response.status_code != 200:
-                    return _error(f"HTTP {response.status_code}")
-                final_url = str(response.url)
-                body = await _read_limited(response)
-    except (httpx.HTTPError, httpx.InvalidURL, UnicodeEncodeError) as exc:
+            status_code, final_url, response_etag, response_modified, body = await _stream_safe_get(
+                client,
+                url,
+                request_headers=request_headers,
+                custom_headers=headers,
+            )
+    except (httpx.HTTPError, httpx.InvalidURL, UnicodeEncodeError, ValueError) as exc:
         message = str(exc).strip() or exc.__class__.__name__
         return _error(message)
+    if status_code == 304:
+        return FetchResult(
+            status="not_modified",
+            entries=[],
+            etag=response_etag or sent_etag,
+            last_modified=response_modified or sent_modified,
+            feed_title=None,
+            error=None,
+        )
+    if status_code != 200:
+        return _error(f"HTTP {status_code}")
     if body is None:
         return _error(f"response exceeds {MAX_FEED_BYTES} bytes")
     try:
@@ -317,10 +371,10 @@ class _LinkCollector(HTMLParser):
             return
         if tag != "link":
             return
-        rel = parsed.get("rel", "").lower()
-        mime = parsed.get("type", "").lower()
+        rel_tokens = parsed.get("rel", "").lower().split()
+        mime = parsed.get("type", "").split(";", 1)[0].strip().lower()
         href = parsed.get("href", "").strip()
-        if rel == "alternate" and href and mime in ("application/rss+xml", "application/atom+xml"):
+        if "alternate" in rel_tokens and href and mime in ("application/rss+xml", "application/atom+xml"):
             self.links.append((href, "atom" if "atom" in mime else "rss"))
 
 
@@ -360,7 +414,7 @@ async def discover_feeds(url: str, *, user_agent: str, timeout: float = 15.0) ->
     try:
         client_ctx = httpx.AsyncClient(
             timeout=timeout,
-            follow_redirects=True,
+            follow_redirects=False,
             headers={"User-Agent": user_agent},
         )
     except (httpx.HTTPError, httpx.InvalidURL, UnicodeEncodeError):
@@ -369,13 +423,15 @@ async def discover_feeds(url: str, *, user_agent: str, timeout: float = 15.0) ->
 
         async def bounded_fetch(target: str) -> tuple[bytes, str] | None:
             try:
-                async with client.stream("GET", target) as response:
-                    response.raise_for_status()
-                    body = await _read_limited(response)
-                    if body is None:
-                        return None
-                    return body, str(response.url)
-            except (httpx.HTTPError, httpx.InvalidURL, UnicodeEncodeError):
+                status_code, final_url, _, _, body = await _stream_safe_get(
+                    client,
+                    target,
+                    request_headers={},
+                )
+                if status_code != 200 or body is None:
+                    return None
+                return body, final_url
+            except (httpx.HTTPError, httpx.InvalidURL, UnicodeEncodeError, ValueError):
                 return None
 
         fetched = await bounded_fetch(url)
@@ -394,7 +450,9 @@ async def discover_feeds(url: str, *, user_agent: str, timeout: float = 15.0) ->
             pass
         doc_base = urljoin(base, collector.base_href) if collector.base_href else base
         for href, feed_type in collector.links:
-            add(urljoin(doc_base, href), feed_type, None)
+            candidate = urljoin(doc_base, href)
+            if _is_http_url(candidate):
+                add(candidate, feed_type, None)
         if candidates:
             return candidates
 

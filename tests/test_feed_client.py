@@ -862,3 +862,64 @@ async def test_discover_feeds_caps_candidate_count(monkeypatch):
     _install(monkeypatch, handler)
     candidates = await discover_feeds("https://example.com/", user_agent="test")
     assert len(candidates) == 50
+
+
+@pytest.mark.asyncio
+async def test_fetch_feed_strips_custom_headers_on_cross_origin_redirect(monkeypatch):
+    seen: list[tuple[str, dict[str, str]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((str(request.url), dict(request.headers)))
+        if request.url.host == "a.example":
+            return httpx.Response(302, headers={"Location": "https://b.example/feed.xml"})
+        return httpx.Response(200, content=RSS)
+
+    _install(monkeypatch, handler)
+    result = await fetch_feed(
+        "https://a.example/feed.xml",
+        etag=None,
+        last_modified=None,
+        user_agent="rss-mcp/test",
+        entry_cap=10,
+        headers={"X-Api-Key": "secret-key", "Cookie": "sid=1"},
+    )
+    assert result.status == "ok"
+    assert seen[0][1]["x-api-key"] == "secret-key"
+    assert seen[0][1]["cookie"] == "sid=1"
+    assert "x-api-key" not in seen[1][1]
+    assert "cookie" not in seen[1][1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "redirect_target",
+    [
+        "http://127.0.0.1:8000/admin",
+        "http://169.254.169.254/latest/meta-data/",
+        "file:///etc/passwd",
+    ],
+)
+async def test_fetch_feed_blocks_redirect_from_public_host_to_private_or_metadata(
+    monkeypatch, redirect_target
+):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "public.example":
+            return httpx.Response(302, headers={"Location": redirect_target})
+        raise AssertionError(f"blocked target should not be fetched: {request.url}")
+
+    _install(monkeypatch, handler)
+    result = await fetch_feed(
+        "https://public.example/feed.xml",
+        etag=None,
+        last_modified=None,
+        user_agent="rss-mcp/test",
+        entry_cap=10,
+    )
+    assert result.status == "error"
+
+
+def test_utf16_doctype_body_yields_no_hints():
+    from rss_mcp.feed_client import _feed_hints
+
+    payload = '<?xml version="1.0"?><!DOCTYPE rss [<!ENTITY t "60">]><rss><channel><ttl>&t;</ttl></channel></rss>'
+    assert _feed_hints(payload.encode("utf-16")) == (None, [], [])

@@ -346,3 +346,27 @@ def test_import_reports_missing_fields_with_a_line_number(tmp_path):
             ],
         )
     conn.close()
+
+
+def test_export_import_preserves_last_item_count(tmp_path):
+    from rss_mcp.portability import export_lines
+
+    src_conn, src_store = _open(_settings(tmp_path / "src"))
+    sub = src_store.add_subscription("https://empty.example/feed")
+    src_store.update_fetch_meta(
+        sub.id,
+        etag=None,
+        last_modified=None,
+        last_fetched_at="2026-11-20T00:00:00Z",
+        last_error=None,
+        item_count=0,
+    )
+    dumped = list(export_lines(src_conn))
+    src_conn.close()
+
+    dst_conn, dst_store = _open(_settings(tmp_path / "dst"))
+    import_lines(dst_conn, dumped)
+    restored = dst_store.get_subscription(1)
+    dst_conn.close()
+    assert restored is not None
+    assert restored.last_item_count == 0

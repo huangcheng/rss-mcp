@@ -1,9 +1,13 @@
 .git
 .venv
 .pytest_cache
+.agents
+.claude
 .qwen
 .superpowers
+.zcode
 dist
 docs
+skills-lock.json
 tests
 uv.lock

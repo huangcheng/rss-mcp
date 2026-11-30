@@ -6,6 +6,11 @@ services:
       - POSTGRES_PASSWORD=${TEMPORAL_POSTGRES_PASSWORD}
     volumes:
       - temporal-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U temporal"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
     restart: unless-stopped
 
   temporal:
@@ -19,7 +24,8 @@ services:
     volumes:
       - temporal-data:/etc/temporal
     depends_on:
-      - temporal-postgres
+      temporal-postgres:
+        condition: service_healthy
     restart: unless-stopped
     logging:
       driver: json-file
@@ -31,7 +37,7 @@ services:
     build: ../../scheduler
     environment:
       - TEMPORAL_ADDRESS=temporal:7233
-      - RSS_MCP_URL=https://rss.wuhan.dev/mcp
+      - RSS_MCP_URL=${RSS_MCP_URL:-http://rss-mcp:8000/mcp}
       - RSS_MCP_TOKEN=${RSS_MCP_TOKEN}
       - RSS_MCP_REFRESH_INTERVAL=30
     depends_on:

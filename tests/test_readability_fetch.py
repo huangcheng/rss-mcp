@@ -196,3 +196,33 @@ async def test_fetch_article_text_returns_none_when_body_exceeds_cap(monkeypatch
         await fetch_article_text("https://example.com/posts/1", user_agent="rss-mcp/test")
         is None
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "http://127.0.0.1:8000/secret",
+        "http://localhost/secret",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://10.0.0.5/internal",
+        "file:///etc/passwd",
+    ],
+)
+async def test_fetch_article_text_blocks_private_and_metadata_urls(monkeypatch, bad_url):
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"blocked target should not be fetched: {request.url}")
+
+    _install(monkeypatch, handler)
+    assert await fetch_article_text(bad_url, user_agent="rss-mcp/test") is None
+
+
+@pytest.mark.asyncio
+async def test_fetch_article_text_blocks_redirect_to_loopback(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "example.com":
+            return httpx.Response(302, headers={"Location": "http://127.0.0.1/internal"})
+        raise AssertionError(f"blocked target should not be fetched: {request.url}")
+
+    _install(monkeypatch, handler)
+    assert await fetch_article_text("https://example.com/post", user_agent="rss-mcp/test") is None

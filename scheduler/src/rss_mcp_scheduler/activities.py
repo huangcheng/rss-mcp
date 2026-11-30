@@ -69,6 +69,10 @@ class McpActivities:
             raise ApplicationError("fetch_feed returned no results")
         row = results[0]
         if row.get("status") == "error":
-            # Retryable: Temporal's retry policy owns the backoff schedule.
-            raise ApplicationError(f"feed fetch failed: {row.get('error')}")
+            # Retryable unless the server already auto-disabled the feed;
+            # retrying fetch_feed(subscription_id) after auto-disable would re-enable it.
+            raise ApplicationError(
+                f"feed fetch failed: {row.get('error')}",
+                non_retryable=bool(row.get("disabled")),
+            )
         return row

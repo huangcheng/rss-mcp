@@ -607,3 +607,42 @@ def test_migration_fails_fast_behind_a_reader(pg_url, tmp_path):
     ).fetchone()
     migrator.close()
     assert recorded["value"] != "stale"
+
+
+def test_update_subscription_changes_url_and_reenables(pg_store):
+    sub = pg_store.add_subscription("https://pg-old.example/feed.xml")
+    pg_store.upsert_entries(sub.id, [EntryInput(guid="pg-1", title="Kept")])
+    pg_store.record_fetch_failure(sub.id, "HTTP 404")
+    pg_store.set_disabled(sub.id, True)
+
+    changed = pg_store.update_subscription(
+        sub.id,
+        url="https://pg-new.example/feed.xml",
+        disabled=False,
+    )
+    assert changed is True
+    updated = pg_store.get_subscription(sub.id)
+    assert updated is not None
+    assert updated.url == "https://pg-new.example/feed.xml"
+    assert updated.disabled is False
+    assert updated.failure_count == 0
+    assert updated.last_error is None
+    assert len(pg_store.list_entries(subscription_id=sub.id, limit=10)) == 1
+
+
+def test_pg_executemany_rolls_back_on_error(pg_url):
+    conn = connect_db(_settings(pg_url))
+    init_db(conn)
+    conn.execute("TRUNCATE subscriptions, entries, entry_state, server_meta RESTART IDENTITY CASCADE")
+    conn.commit()
+    with pytest.raises(psycopg.IntegrityError):
+        conn.executemany(
+            "INSERT INTO subscriptions (url, created_at) VALUES (?, ?)",
+            [
+                ("https://dup.example/feed.xml", "2026-01-01T00:00:00Z"),
+                ("https://dup.example/feed.xml", "2026-01-01T00:00:00Z"),
+            ],
+        )
+    # Must not stay stuck in InFailedSqlTransaction.
+    assert conn.execute("SELECT COUNT(*) AS n FROM subscriptions").fetchone()["n"] == 0
+    conn.close()

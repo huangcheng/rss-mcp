@@ -26,7 +26,7 @@ Temporal worker that durably refreshes [rss-mcp](https://pypi.org/project/rss-mc
 uv run rss-mcp-worker
 ```
 
-The worker creates the schedule on startup if it does not exist. Deployment (Temporal server + UI + worker via docker compose, Caddy in front of the UI) lives in `../deploy/temporal/`.
+The worker creates the schedule on startup if it does not exist. Deployment (Temporal server + Postgres + worker via docker compose) lives in `../deploy/temporal/`. If you have more than ~100 active subscriptions, raise `RSS_MCP_RATE_LIMIT_PER_MINUTE` (default 120) on the server so concurrent child workflows do not self-throttle.
 
 ## Tests
 

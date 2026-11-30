@@ -13,7 +13,7 @@
 | MCP 工具 | 15 个工具的名称与完整 `inputSchema`（参数名、类型、是否必填、默认值、`anyOf` 结构） | `mcp.tools` |
 | MCP 资源 | `rss://subscriptions`、`rss://entries/unread` 的 URI | `mcp.resources` |
 | MCP 提示词 | `daily-digest` | `mcp.prompts` |
-| CLI | 子命令 `serve`/`status`/`export-db`/`import-db`，`serve` 的四个参数，默认命令 `serve` | `cli` |
+| CLI | 子命令 `serve`/`status`/`digest`/`export-db`/`import-db`，`serve` 的四个参数，默认命令 `serve` | `cli` |
 | 环境变量 | `RSS_MCP_*` 的名称与语义（值域变化不算破坏，重命名算） | `env` |
 | 指标 | `rss_mcp_*` 指标族名称与标签键（新增指标不算破坏，重命名/删除算） | `metrics` |
 | 数据库 schema | 表/列/索引名称；迁移只能加，不能不加迁移就改语义 | —（由迁移测试覆盖） |

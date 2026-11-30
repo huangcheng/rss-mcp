@@ -75,3 +75,15 @@ def test_build_opml_groups_by_first_tag():
     assert [el.get("text") for el in folders] == ["技术", "资讯"]
     assert folders[0].find("outline").get("xmlUrl") == "https://example.com/tech.xml"
     assert body[-1].get("xmlUrl") == "https://example.com/plain.xml"
+
+
+def test_parse_opml_rejects_doctype_and_oversized_input(monkeypatch):
+    import pytest
+    from rss_mcp import opml as opml_mod
+
+    with pytest.raises(ET.ParseError):
+        parse_opml('<?xml version="1.0"?><!DOCTYPE opml [<!ENTITY a "b">]><opml/>')
+
+    monkeypatch.setattr(opml_mod, "MAX_OPML_BYTES", 32)
+    with pytest.raises(ET.ParseError):
+        parse_opml("<opml><body>" + ("x" * 64) + "</body></opml>")

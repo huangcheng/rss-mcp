@@ -29,13 +29,14 @@ stdout 是协议通道，日志一律走 stderr —— 所以 `RSS_MCP_LOG_FORMA
 docker run -d --name rss-mcp -p 127.0.0.1:8000:8000 \
   -e RSS_MCP_AUTH_TOKEN=<bearer> \
   -v rss-data:/data \
-  rss-mcp-server:0.5.1 serve --transport streamable-http --host 0.0.0.0 --port 8000
+  rss-mcp-server:0.7.0 serve --transport streamable-http --host 0.0.0.0 --port 8000
 ```
 
 - 镜像内 `ENTRYPOINT ["rss-mcp"]`、`CMD ["serve", "--transport", "streamable-http", ...]`，
   所以 `docker run <image> status` 可以直接跑自检。
 - 鉴权：`RSS_MCP_AUTH_TOKEN`（单 token）或 `RSS_MCP_AUTH_TOKENS`（逗号分隔多 token，便于轮换）。
-  未设置时**任何请求都会被拒**，不会退化成匿名。
+  未设置时 bearer 鉴权**不会启用**（HTTP `/mcp` 会匿名放行），因此暴露到本机回环之外前必须设置 token 或前置鉴权代理。
+  `/metrics` 则是另一套策略：未设 `RSS_MCP_METRICS_TOKEN` 时直接返回 404。
 - 反向代理只需转发 `POST/GET/DELETE /mcp` 与 `GET /healthz`；`/metrics` 建议只在内网暴露。
 - 协议行为：同一端点上同时支持 2026-07-28（无状态、每请求一个 POST）与 ≤2025-11-25（initialize 握手），
   由请求头/`_meta` 自动判定。

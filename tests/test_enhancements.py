@@ -476,3 +476,98 @@ def test_load_settings_invalid_numbers_fall_back(monkeypatch):
     assert s.fetch_concurrency == 8
     assert s.refresh_interval is None
     assert s.retention_days is None
+
+
+@pytest.mark.asyncio
+async def test_static_token_verifier_rejects_non_ascii_token_without_500(tmp_path):
+    from rss_mcp.server import build_http_app, create_server
+
+    settings = _settings(tmp_path, auth_token="sekrit")
+    app = build_http_app(create_server(settings), settings)
+    statuses: list[int] = []
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/mcp",
+        "raw_path": b"/mcp",
+        "query_string": b"",
+        "headers": [
+            (b"host", b"127.0.0.1:8000"),
+            (b"authorization", b"Bearer \xe9"),
+            (b"content-type", b"application/json"),
+        ],
+        "client": ("127.0.0.1", 12345),
+        "server": ("127.0.0.1", 8000),
+    }
+
+    async def receive():
+        return {"type": "http.request", "body": b"{}", "more_body": False}
+
+    async def send(msg):
+        if msg["type"] == "http.response.start":
+            statuses.append(msg["status"])
+
+    await app(scope, receive, send)
+    assert statuses == [401]
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_ignores_unrecognized_bearer_tokens_and_bounds_buckets(tmp_path):
+    from rss_mcp.server import _RateLimitMiddleware, build_http_app, create_server
+
+    settings = _settings(tmp_path, auth_token="valid-token", rate_limit_per_minute=2)
+    app = build_http_app(create_server(settings), settings)
+    async with _http_app_endpoint(settings) as base:
+        async with httpx.AsyncClient() as http:
+            # Rotating bogus tokens shares the IP bucket and gets throttled after 2 hits.
+            fake_statuses = [
+                (await http.get(f"{base}/healthz", headers={"Authorization": f"Bearer fake-{i}"})).status_code
+                for i in range(4)
+            ]
+            # Recognized bearer token still gets its own bucket.
+            valid_status = (
+                await http.get(f"{base}/healthz", headers={"Authorization": "Bearer valid-token"})
+            ).status_code
+    assert fake_statuses == [200, 200, 429, 429]
+    assert valid_status == 200
+    assert isinstance(app._app, _RateLimitMiddleware)
+    assert len(app._app._hits) <= _RateLimitMiddleware._MAX_BUCKETS
+
+
+@pytest.mark.asyncio
+async def test_add_subscription_rejects_invalid_and_metadata_urls(tmp_path):
+    from rss_mcp.server import create_server
+
+    settings = _settings(tmp_path)
+    async with Client(create_server(settings)) as client:
+        for bad in ("", "   ", "file:///etc/passwd", "https://example.com/a\nb", "http://169.254.169.254/latest"):
+            result = await client.call_tool("add_subscription", {"url": bad})
+            assert result.is_error is True, bad
+
+
+def test_render_digest_handles_missing_entry_title():
+    from rss_mcp.server import render_digest
+
+    rendered = render_digest(
+        {
+            "generated_at": "2026-11-30T00:00:00Z",
+            "pending": 1,
+            "delivered": 1,
+            "marked_read": 0,
+            "subscriptions": [{"id": 1, "title": "Feed"}],
+            "entries": [
+                {
+                    "subscription_id": 1,
+                    "title": None,
+                    "url": "https://example.com/item",
+                    "published_at": None,
+                    "summary": None,
+                }
+            ],
+        }
+    )
+    assert "[None]" not in rendered
+    assert "[https://example.com/item](https://example.com/item)" in rendered

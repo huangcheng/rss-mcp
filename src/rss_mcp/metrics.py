@@ -106,7 +106,7 @@ def render_metrics(
         for host, row in sorted(hosts.items()):
             if row["last_success"]:
                 parts.append(
-                    f'rss_mcp_feed_last_success_timestamp_seconds{{host="{host}"}} {row["last_success"]}'
+                    f'rss_mcp_feed_last_success_timestamp_seconds{{host="{_escape(host)}"}} {row["last_success"]}'
                 )
         _family(
             parts,
@@ -115,7 +115,9 @@ def render_metrics(
             "Sum of consecutive fetch failures across feeds per host.",
         )
         for host, row in sorted(hosts.items()):
-            parts.append(f'rss_mcp_feed_consecutive_failures{{host="{host}"}} {row["failures"]}')
+            parts.append(
+                f'rss_mcp_feed_consecutive_failures{{host="{_escape(host)}"}} {row["failures"]}'
+            )
 
     last_success = parse_timestamp(payload["fetching"]["last_successful_fetch_at"])
     if last_success is not None:

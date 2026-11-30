@@ -146,12 +146,14 @@ class SqliteDialect:
     conflict_nothing = ""
     null_safe_neq = "IS NOT"
     search_errors: tuple[type[Exception], ...] = (sqlite3.OperationalError,)
+    integrity_errors: tuple[type[Exception], ...] = (sqlite3.IntegrityError,)
 
     def connect(self, db_path: Path) -> sqlite3.Connection:
         db_path = Path(db_path)
         db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(db_path)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 5000")
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA synchronous = NORMAL")
@@ -218,9 +220,17 @@ class _PgConnection:
             raise
 
     def executemany(self, sql: str, params_seq: Any) -> None:
-        # psycopg3 exposes executemany on cursors only.
-        with self._conn.cursor() as cursor:
-            cursor.executemany(sql.replace("?", "%s"), params_seq)
+        # psycopg3 exposes executemany on cursors only; mirror execute()'s
+        # rollback guard so a failed batch never leaves the connection aborted.
+        try:
+            with self._conn.cursor() as cursor:
+                cursor.executemany(sql.replace("?", "%s"), params_seq)
+        except Exception:
+            from psycopg.pq import TransactionStatus
+
+            if self._conn.info.transaction_status != TransactionStatus.IDLE:
+                self._conn.rollback()
+            raise
 
     def begin_batch(self) -> None:
         """Open one transaction for a multi-row write on an autocommit conn.
@@ -258,6 +268,14 @@ class PostgresDialect:
     conflict_nothing = " ON CONFLICT DO NOTHING"
     null_safe_neq = "IS DISTINCT FROM"
     search_errors: tuple[type[Exception], ...] = ()
+
+    @property
+    def integrity_errors(self) -> tuple[type[Exception], ...]:
+        try:
+            import psycopg
+        except ImportError:
+            return ()
+        return (psycopg.IntegrityError,)
 
     def __init__(self, conn: _PgConnection | None = None) -> None:
         self._conn = conn
@@ -353,10 +371,20 @@ class PostgresDialect:
                 f"GENERATED ALWAYS AS (to_tsvector('{desired}', "
                 "coalesce(title, '') || ' ' || coalesce(summary, '') || ' ' || coalesce(content, ''))) STORED"
             )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS entries_search_idx ON entries USING GIN (search_vector)"
-        )
-        conn.commit()
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS entries_search_idx ON entries USING GIN (search_vector)"
+            )
+            conn.commit()
+            return
+        idx_row = conn.execute(
+            "SELECT 1 FROM pg_indexes WHERE schemaname = current_schema()"
+            " AND tablename = 'entries' AND indexname = 'entries_search_idx'"
+        ).fetchone()
+        if idx_row is None:
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS entries_search_idx ON entries USING GIN (search_vector)"
+            )
+            conn.commit()
 
     def tags_exists(self, alias: str) -> str:
         return (

@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import re
 import xml.etree.ElementTree as ET
 
 from rss_mcp.models import Subscription
+
+MAX_OPML_BYTES = 5 * 1024 * 1024
+_FORBIDDEN_DECL = re.compile(r"<!(?:doctype|entity)", re.IGNORECASE)
 
 
 def _local(tag: str) -> str:
@@ -30,6 +34,10 @@ def _title(element: ET.Element, url: str) -> str | None:
 
 
 def parse_opml(xml: str) -> list[tuple[str, str | None, list[str]]]:
+    if len(xml.encode("utf-8", errors="ignore")) > MAX_OPML_BYTES:
+        raise ET.ParseError("OPML document exceeds size limit")
+    if _FORBIDDEN_DECL.search(xml):
+        raise ET.ParseError("OPML document must not contain DTD declarations")
     root = ET.fromstring(xml)
     parents = {child: parent for parent in root.iter() for child in parent}
     feeds: list[tuple[str, str | None, list[str]]] = []
