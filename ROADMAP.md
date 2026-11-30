@@ -74,6 +74,15 @@ Born from the 0.5.2 incident: the lock that froze `/healthz` was invisible and t
 
 - **Feed address changes in place**: `update_subscription(url=…)` moves a subscription to a new feed URL. Entries, read state, tags and filters are kept; ETag/Last-Modified, RSS `ttl`/`skipHours`/`skipDays` hints, last-fetched time and failure state reset so the next refresh is a clean full fetch. Rejected if the new URL is already subscribed to another id. Additive optional argument; the freeze manifest is regenerated.
 
+## 0.7.1 — released 2026-11-30
+
+- **Security hardening**: subscription URLs must be http(s) without control characters and may not target cloud metadata or link-local addresses. Feed and article fetches follow redirects manually: per-feed headers (`Cookie`, `X-Api-Key`, …) are dropped on cross-origin hops, and public hosts cannot redirect into loopback/private/metadata addresses. `read_entry(fetch_full=true)` blocks private and local targets.
+- **HTTP**: non-ASCII bearer tokens return 401 instead of 500; the rate limiter only keys on recognized tokens and its bucket map is bounded.
+- **PostgreSQL parity**: `update_subscription(url=…, disabled=false)` no longer fails with a duplicate-column SQL error; failed batch writes roll back; the search index is only created when missing.
+- **Consistency**: `since` filters treat undated entries by fetch time; a changed URL clears a stale duplicate link; `export-db`/`import-db` keep `last_item_count`; Prometheus host labels are escaped.
+- **Scheduler**: a feed auto-disabled by the server is not retried by Temporal (retries would re-enable it).
+- **Packaging**: the sdist no longer includes local agent scratch files.
+
 ## 0.5.x — remaining robustness work
 
 - `curl_cffi` (TLS impersonation) stays deferred. 2026-11-20: the live library had 0 failing and 0 empty feeds, and 24h of JSON logs contained no 403/429. Revisit only when a feed you want to keep fails with 403/429 plus a Cloudflare challenge; deleting the feed is still the cheaper answer.
