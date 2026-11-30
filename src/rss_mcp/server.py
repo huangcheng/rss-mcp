@@ -631,6 +631,17 @@ class _RateLimitMiddleware:
         while hits and hits[0] <= now - 60:
             hits.popleft()
         if len(hits) >= self._per_minute:
+            # Rejected requests never enter the deque, so the count stays at the
+            # cap until the window slides: logging only at exactly the cap means
+            # one line per request that still gets through, never one per hit.
+            # A hammering client is bounded by the limit itself, not its rate.
+            if len(hits) == self._per_minute:
+                logger.warning(
+                    "rate limit exceeded: client=%s path=%s limit=%d/min",
+                    key,
+                    scope.get("path"),
+                    self._per_minute,
+                )
             response = JSONResponse({"error": "rate limit exceeded"}, status_code=429)
             await response(scope, receive, send)
             return

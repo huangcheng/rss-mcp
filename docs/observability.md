@@ -8,6 +8,8 @@
 - 默认人类可读行；`RSS_MCP_LOG_FORMAT=json` 切到每行一个 JSON 对象（写 stderr）。
 - 字段：`ts`（ISO 8601 UTC）、`level`、`logger`、`msg`；HTTP 请求附带 `http_method`/`http_path`/
   `mcp_method`/`mcp_name`；装了 OTel 时再附 `trace_id`/`span_id`。
+- 限流拒绝（429）记一条 `WARNING`：`client=` 是 token/IP 的哈希（不落原文），另附 `path` 与限额。
+  持续超限的客户端每放行一个请求才再记一条，所以日志量上限等于限额本身，刷屏刷不爆日志。
 - 常见查法：
 
 ```bash
@@ -27,6 +29,9 @@ RSS_MCP_OTEL_OTLP_ENDPOINT=http://tempo:4318/v1/traces
 - 自定义 span：`rss.feed_fetch`（属性 `rss.subscription.id`、`rss.feed.host`；**不记录完整 URL**，
   避免把 URL 里的凭证写进 trace）、`rss.refresh_all`（属性 `rss.round.*`）。
 - 关闭时零开销：没有 endpoint 就不装 provider。
+- 资源属性和采样走标准 `OTEL_*` 变量，不用改代码：容器里加
+  `OTEL_RESOURCE_ATTRIBUTES=deployment.environment=prod`，Tempo 里就能区分线上容器和本地 uvx；
+  `OTEL_TRACES_SAMPLER` 同理。这些不是 `RSS_MCP_*`，不在冻结面里。
 
 ## 3. 指标（`/metrics`，需设 token）
 
@@ -106,6 +111,10 @@ RSS_MCP_OTEL_OTLP_ENDPOINT=http://tempo:4318/v1/traces
 
 ## 已知的观测盲点
 
+- **HTTP 层没有 span。** SDK 中间件只包 JSON-RPC 消息，所以 `/healthz`、`/metrics`、SSE `GET /mcp`、
+  会话 `DELETE /mcp`、鉴权 401 和限流 429 都不进 trace。这是有意的：ASGI 自动插桩会让每个
+  `POST /mcp` 在 span metrics 里双计（HTTP span + 消息 span），还要再排除健康检查与抓取噪音。
+  429 走日志（见上），`/healthz` 走 `rss_mcp_up`。
 - 指标是**抓取时**的状态，看不到两次抓取之间的瞬时尖峰；需要时看 traces。
 - `duplicates_hidden` 只统计有 `duplicate_of` 的副本；跨源同 URL 但没有共同 keeper 的情况不计。
 - 日志轮转交给容器运行时（`json-file`，10MB × 3）；长期留存需要外部收集。

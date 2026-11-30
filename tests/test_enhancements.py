@@ -451,6 +451,24 @@ async def test_rate_limit_returns_429_after_cap(tmp_path):
     assert statuses[3:] == [429, 429]
 
 
+@pytest.mark.asyncio
+async def test_rate_limit_logs_first_rejection_only(tmp_path, caplog):
+    settings = _settings(tmp_path, rate_limit_per_minute=2)
+    async with _http_app_endpoint(settings) as base:
+        async with httpx.AsyncClient() as http:
+            with caplog.at_level("WARNING", logger="rss_mcp"):
+                statuses = [(await http.get(f"{base}/healthz")).status_code for _ in range(4)]
+    assert statuses == [200, 200, 429, 429]
+    rejections = [r for r in caplog.records if "rate limit exceeded" in r.getMessage()]
+    # One line for the burst, not one per rejected request.
+    assert [r.levelname for r in rejections] == ["WARNING"]
+    message = rejections[0].getMessage()
+    assert "path=/healthz" in message
+    assert "limit=2/min" in message
+    # The bucket key is a hash: no raw client address or token reaches the log.
+    assert "127.0.0.1" not in message
+
+
 def test_load_settings_parses_new_env_vars(monkeypatch):
     monkeypatch.setenv("RSS_MCP_AUTH_TOKENS", "a, b ,,c")
     monkeypatch.setenv("RSS_MCP_FETCH_CONCURRENCY", "4")
