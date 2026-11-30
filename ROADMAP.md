@@ -70,6 +70,10 @@ Born from the 0.5.2 incident: the lock that froze `/healthz` was invisible and t
 - **`rss-mcp digest`.** Terminal reading that shares the `get_digest` delivery cursor: markdown grouped by source, `--tag/--limit/--per-feed/--since/--mark-read/--json/--include-delivered/--replay-days`. The digest assembly was extracted so the tool and the CLI cannot diverge.
 - Frozen surface updated deliberately: three metric families and the `digest` subcommand added to `docs/freeze-manifest.json`.
 
+## 0.7.0 — released 2026-11-30
+
+- **Feed address changes in place**: `update_subscription(url=…)` moves a subscription to a new feed URL. Entries, read state, tags and filters are kept; ETag/Last-Modified, RSS `ttl`/`skipHours`/`skipDays` hints, last-fetched time and failure state reset so the next refresh is a clean full fetch. Rejected if the new URL is already subscribed to another id. Additive optional argument; the freeze manifest is regenerated.
+
 ## 0.5.x — remaining robustness work
 
 - `curl_cffi` (TLS impersonation) stays deferred. 2026-11-20: the live library had 0 failing and 0 empty feeds, and 24h of JSON logs contained no 403/429. Revisit only when a feed you want to keep fails with 403/429 plus a Cloudflare challenge; deleting the feed is still the cheaper answer.
