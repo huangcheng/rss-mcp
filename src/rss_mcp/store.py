@@ -529,9 +529,42 @@ class Store:
         include_keywords: list[str] | None = None,
         exclude_keywords: list[str] | None = None,
         fetch_interval: int | None = None,
+        url: str | None = None,
     ) -> bool:
         assignments: list[str] = []
         params: list[object] = []
+        if url is not None:
+            normalized = _normalized_url(url)
+            if normalized is None:
+                raise ValueError("url must not be empty")
+            current = self._conn.execute(
+                "SELECT url FROM subscriptions WHERE id = ?",
+                (subscription_id,),
+            ).fetchone()
+            if current is not None and current["url"] != normalized:
+                clash = self._conn.execute(
+                    "SELECT id FROM subscriptions WHERE url = ? AND id != ?",
+                    (normalized, subscription_id),
+                ).fetchone()
+                if clash is not None:
+                    raise ValueError(f"url already subscribed (id {clash['id']}): {normalized}")
+                assignments.append("url = ?")
+                params.append(normalized)
+                # Validators, feed hints and failure state belong to the old
+                # URL; clearing them makes the next refresh a clean full fetch.
+                assignments.extend(
+                    [
+                        "etag = NULL",
+                        "last_modified = NULL",
+                        "last_fetched_at = NULL",
+                        "last_error = NULL",
+                        "failure_count = 0",
+                        "ttl = NULL",
+                        "skip_hours = NULL",
+                        "skip_days = NULL",
+                        "last_item_count = NULL",
+                    ]
+                )
         if title is not None:
             assignments.append("title = ?")
             params.append(title.strip() or None)

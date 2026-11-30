@@ -12,7 +12,7 @@
 | 工具 | 参数 |
 |---|---|
 | `add_subscription` * | `url*`, `title`, `tags`, `user_agent`, `headers`, `muted`, `include_keywords`, `exclude_keywords`, `fetch_interval` |
-| `update_subscription` * | `subscription_id*`, `title`, `tags`, `user_agent`, `headers`, `disabled`, `muted`, `include_keywords`, `exclude_keywords`, `fetch_interval` |
+| `update_subscription` * | `subscription_id*`, `title`, `tags`, `user_agent`, `headers`, `disabled`, `muted`, `include_keywords`, `exclude_keywords`, `fetch_interval`, `url` |
 | `remove_subscription` * | `subscription_id*` |
 | `list_subscriptions` | `tag`, `failing_only` |
 | `discover_feed` * | `url*` |

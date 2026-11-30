@@ -836,25 +836,30 @@ def create_server(settings: Settings | None = None) -> MCPServer:
         include_keywords: list[str] | None = None,
         exclude_keywords: list[str] | None = None,
         fetch_interval: int | None = None,
+        url: str | None = None,
         *, ctx: Context,
     ) -> dict[str, Any]:
-        """Edit a subscription. Omitted fields are unchanged; empty string/dict/list clears a field. disabled=False re-enables and resets the failure count. Changing keyword rules re-applies them to already cached entries. fetch_interval sets a per-feed minimum seconds between refreshes (max 2147483647); 0 clears it, leaving the feed's RSS ttl or the global cadence in effect."""
+        """Edit a subscription. Omitted fields are unchanged; empty string/dict/list clears a field. url moves the subscription to a new feed address (cached entries and read state are kept; ETag/Last-Modified, RSS hints and failure state reset; it must not already be subscribed). disabled=False re-enables and resets the failure count. Changing keyword rules re-applies them to already cached entries. fetch_interval sets a per-feed minimum seconds between refreshes (max 2147483647); 0 clears it, leaving the feed's RSS ttl or the global cadence in effect."""
         app = _app(ctx)
         _validate_fetch_interval(fetch_interval)
         if app.store.get_subscription(subscription_id) is None:
             raise ToolError(f"subscription not found: {subscription_id}")
-        app.store.update_subscription(
-            subscription_id,
-            title=title,
-            tags=tags,
-            user_agent=user_agent,
-            headers=headers,
-            disabled=disabled,
-            muted=muted,
-            include_keywords=include_keywords,
-            exclude_keywords=exclude_keywords,
-            fetch_interval=fetch_interval,
-        )
+        try:
+            app.store.update_subscription(
+                subscription_id,
+                title=title,
+                tags=tags,
+                user_agent=user_agent,
+                headers=headers,
+                disabled=disabled,
+                muted=muted,
+                include_keywords=include_keywords,
+                exclude_keywords=exclude_keywords,
+                fetch_interval=fetch_interval,
+                url=url,
+            )
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
         # Mute and keyword rules change which entries readers see.
         if muted is not None or include_keywords is not None or exclude_keywords is not None:
             await _notify(app, _SUBSCRIPTIONS_URI, _UNREAD_URI)

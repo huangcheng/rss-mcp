@@ -267,6 +267,36 @@ async def test_update_subscription_edits_clears_and_re_enables(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_update_subscription_changes_url(tmp_path):
+    from rss_mcp.server import create_server
+
+    settings = _settings(tmp_path)
+    conn, store = _open_store(settings)
+    sub = store.add_subscription("https://example.com/old.xml")
+    other = store.add_subscription("https://example.com/other.xml")
+    store.record_fetch_failure(sub.id, "HTTP 404")
+    conn.close()
+
+    async with Client(create_server(settings)) as client:
+        moved = await client.call_tool(
+            "update_subscription",
+            {"subscription_id": sub.id, "url": "  https://example.com/new.xml  "},
+        )
+        clash = await client.call_tool(
+            "update_subscription", {"subscription_id": sub.id, "url": other.url}
+        )
+        blank = await client.call_tool("update_subscription", {"subscription_id": sub.id, "url": " "})
+
+    payload = moved.structured_content
+    assert payload["id"] == sub.id
+    assert payload["url"] == "https://example.com/new.xml"
+    assert payload["failure_count"] == 0
+    assert payload["last_error"] is None
+    assert clash.is_error is True
+    assert blank.is_error is True
+
+
+@pytest.mark.asyncio
 async def test_search_returns_match_snippet(tmp_path):
     from rss_mcp.server import create_server
 
