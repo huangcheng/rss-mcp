@@ -475,8 +475,8 @@ async def test_rate_limit_logs_rejection_at_most_once_a_minute(caplog):
             await limiter(dict(scope), receive, send)
         first_burst = [r for r in caplog.records if "rate limit exceeded" in r.getMessage()]
         # A minute later the same client is told again — once.
-        for key in limiter._warned_at:
-            limiter._warned_at[key] -= 61
+        for key in limiter._warn._last:
+            limiter._warn._last[key] -= 61
         await limiter(dict(scope), receive, send)
     lines = [r for r in caplog.records if "rate limit exceeded" in r.getMessage()]
     assert statuses == [200, 429, 429, 429]
@@ -491,7 +491,48 @@ async def test_rate_limit_logs_rejection_at_most_once_a_minute(caplog):
     assert "203.0.113.9" not in message
     # Evicting a bucket drops its log throttle with it, so the dict cannot outgrow the table.
     limiter._evict_stale(10**12)
-    assert limiter._hits == {} and limiter._warned_at == {}
+    assert limiter._hits == {} and limiter._warn._last == {}
+
+
+def test_warn_throttle_is_once_a_minute_and_bounded():
+    from rss_mcp.server import _WarnThrottle
+
+    throttle = _WarnThrottle()
+    assert throttle.due("a", now=0) is True
+    assert throttle.due("a", now=59) is False
+    assert throttle.due("a", now=60) is True
+    throttle.drop("a")
+    assert throttle.due("a", now=61) is True
+    # A full table sheds half of itself instead of growing without bound.
+    for i in range(_WarnThrottle._MAX_KEYS + 1):
+        throttle.due(f"k{i}", now=100)
+    assert len(throttle._last) <= _WarnThrottle._MAX_KEYS
+
+
+@pytest.mark.asyncio
+async def test_auth_rejections_are_logged_once_a_minute(tmp_path, caplog):
+    settings = _settings(tmp_path, auth_token="valid-token")
+    async with _http_app_endpoint(settings) as base:
+        async with httpx.AsyncClient() as http:
+            with caplog.at_level("WARNING", logger="rss_mcp"):
+                bad = [
+                    (
+                        await http.post(
+                            f"{base}/mcp", json={}, headers={"Authorization": "Bearer stale-token"}
+                        )
+                    ).status_code
+                    for _ in range(3)
+                ]
+                missing = (await http.post(f"{base}/mcp", json={})).status_code
+    assert bad == [401, 401, 401]
+    assert missing == 401
+    lines = [r.getMessage() for r in caplog.records if "auth rejected (401)" in r.getMessage()]
+    # The same stale token gets one line; a request with no bearer at all is a different caller.
+    assert len(lines) == 2
+    assert "caller=tok:" in lines[0] and "path=/mcp" in lines[0]
+    assert "caller=ip:" in lines[1]
+    # Only a truncated hash of the presented token reaches the log.
+    assert "stale-token" not in "".join(lines)
 
 
 def test_load_settings_parses_new_env_vars(monkeypatch):

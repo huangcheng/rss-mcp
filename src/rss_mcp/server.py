@@ -582,6 +582,29 @@ class _RequestLogContext:
             request_context.reset(token)
 
 
+class _WarnThrottle:
+    """At most one WARNING per key per minute, over a bounded key table."""
+
+    _MAX_KEYS = 4096
+
+    def __init__(self) -> None:
+        self._last: dict[str, float] = {}
+
+    def due(self, key: str, now: float) -> bool:
+        last = self._last.get(key)
+        if last is not None and now - last < 60:
+            return False
+        if len(self._last) >= self._MAX_KEYS:
+            expired = [k for k, t in self._last.items() if now - t >= 60]
+            for k in expired or list(self._last)[: self._MAX_KEYS // 2]:
+                del self._last[k]
+        self._last[key] = now
+        return True
+
+    def drop(self, key: str) -> None:
+        self._last.pop(key, None)
+
+
 class _RateLimitMiddleware:
     """Sliding-window per-client request cap; keys on recognized bearer token or client IP."""
 
@@ -592,11 +615,9 @@ class _RateLimitMiddleware:
         self._per_minute = per_minute
         self._valid_tokens = [tok.encode("utf-8") for tok in valid_tokens if tok]
         self._hits: dict[str, deque[float]] = {}
-        # When this bucket last had a 429 logged. A rejection leaves no span
-        # (it never reaches the SDK's message middleware), so the log line is
-        # the only trace — but a hammering client gets one a minute, not one
-        # per request.
-        self._warned_at: dict[str, float] = {}
+        # A 429 leaves no span (it never reaches the SDK's message middleware),
+        # so the log line is the only trace — one per bucket per minute.
+        self._warn = _WarnThrottle()
 
     def _bucket_key(self, scope: Any) -> str:
         if self._valid_tokens:
@@ -614,7 +635,7 @@ class _RateLimitMiddleware:
 
     def _drop(self, key: str) -> None:
         self._hits.pop(key, None)
-        self._warned_at.pop(key, None)
+        self._warn.drop(key)
 
     def _evict_stale(self, now: float) -> None:
         cutoff = now - 60
@@ -639,9 +660,7 @@ class _RateLimitMiddleware:
         while hits and hits[0] <= now - 60:
             hits.popleft()
         if len(hits) >= self._per_minute:
-            last_warned = self._warned_at.get(key)
-            if last_warned is None or now - last_warned >= 60:
-                self._warned_at[key] = now
+            if self._warn.due(key, now):
                 logger.warning(
                     "rate limit exceeded: client=%s path=%s limit=%d/min",
                     key,
@@ -653,6 +672,46 @@ class _RateLimitMiddleware:
             return
         hits.append(now)
         await self._app(scope, receive, send)
+
+
+class _AuthFailureLog:
+    """WARNING on every 401 the app sends, once a minute per caller.
+
+    The SDK's RequireAuthMiddleware answers a missing or bad bearer itself,
+    before any message span exists, and /metrics rejects a wrong token the
+    same way — so the response is the only place both show up. Callers that
+    presented a token are told apart by a truncated hash of it: enough to
+    recognize one stale client across lines, never the secret itself.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self._app = app
+        self._warn = _WarnThrottle()
+
+    def _caller(self, scope: Any) -> str:
+        for name, value in scope.get("headers") or ():
+            if name.lower() == b"authorization":
+                scheme, _, presented = value.partition(b" ")
+                if scheme.lower() == b"bearer" and presented.strip():
+                    return "tok:" + hashlib.sha256(presented.strip()).hexdigest()[:16]
+                break
+        client = scope.get("client") or ("unknown", 0)
+        return "ip:" + hashlib.sha256(str(client[0]).encode("utf-8")).hexdigest()[:16]
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self._app(scope, receive, send)
+            return
+        caller = self._caller(scope)
+        path = scope.get("path")
+
+        async def send_wrapper(message: Any) -> None:
+            if message["type"] == "http.response.start" and message["status"] == 401:
+                if self._warn.due(caller, time.monotonic()):
+                    logger.warning("auth rejected (401): caller=%s path=%s", caller, path)
+            await send(message)
+
+        await self._app(scope, receive, send_wrapper)
 
 
 async def _healthz(request: Request) -> JSONResponse:
@@ -703,7 +762,9 @@ def build_http_app(
     if settings.metrics_token:
         rate_tokens.append(settings.metrics_token)
     return _RequestLogContext(
-        _RateLimitMiddleware(app, settings.rate_limit_per_minute, valid_tokens=rate_tokens)
+        _RateLimitMiddleware(
+            _AuthFailureLog(app), settings.rate_limit_per_minute, valid_tokens=rate_tokens
+        )
     )
 
 

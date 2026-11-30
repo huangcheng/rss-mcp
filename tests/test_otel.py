@@ -214,6 +214,103 @@ def test_setup_telemetry_registers_provider():
     assert "True TracerProvider" in out.stdout
 
 
+@pytest.mark.asyncio
+async def test_httpx_spans_redact_url_secrets(span_exporter):
+    import asyncio
+
+    import httpx
+
+    pytest.importorskip("opentelemetry.instrumentation.httpx")
+    from rss_mcp.telemetry import _instrument_httpx, shutdown_telemetry
+
+    # The instrumentation wraps the real AsyncHTTPTransport method, so a
+    # MockTransport would never produce a span; answer on a real socket instead.
+    async def handle(reader, writer):
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx")
+            await writer.drain()
+        except Exception:
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        assert _instrument_httpx() is True
+        async with httpx.AsyncClient() as client:
+            # url_guard keys its DNS check on this exact type; instrumentation
+            # must not swap the transport out from under it.
+            assert isinstance(client._transport, httpx.AsyncHTTPTransport)
+            await client.get(
+                f"http://user:pw@127.0.0.1:{port}/p/a?token=SECRET#frag",
+                headers={"X-Api-Key": "key-secret"},
+            )
+    finally:
+        server.close()
+        shutdown_telemetry()
+    client_spans = [s for s in span_exporter if s.kind.name == "CLIENT"]
+    assert [s.name for s in client_spans] == ["GET"]
+    attributes = dict(client_spans[0].attributes)
+    assert attributes["http.url"] == f"http://127.0.0.1:{port}/p/a"
+    assert attributes["http.status_code"] == 200
+    dumped = repr(attributes)
+    for secret in ("SECRET", "pw", "key-secret", "X-Api-Key", "#frag"):
+        assert secret not in dumped
+
+
+@pytest.mark.asyncio
+async def test_redact_hook_covers_both_semconv_spellings():
+    import httpx
+
+    from rss_mcp.telemetry import _redact_request_url
+
+    class FakeSpan:
+        def __init__(self, **attributes):
+            self.attributes = dict(attributes)
+
+        def set_attribute(self, key, value):
+            self.attributes[key] = value
+
+    request = httpx.Request("GET", "https://user:pw@feeds.example:8443/p/a?token=SECRET#frag")
+    old = FakeSpan(
+        **{"http.method": "GET", "http.url": "https://user:pw@feeds.example:8443/p/a?token=SECRET#frag"}
+    )
+    await _redact_request_url(old, request)
+    assert old.attributes["http.url"] == "https://feeds.example:8443/p/a"
+
+    # OTEL_SEMCONV_STABILITY_OPT_IN=http records url.full plus url.query.
+    new = FakeSpan(
+        **{
+            "url.full": "https://feeds.example:8443/p/a?token=SECRET#frag",
+            "url.query": "token=SECRET",
+            "url.scheme": "https",
+        }
+    )
+    await _redact_request_url(new, request)
+    assert new.attributes == {"url.full": "https://feeds.example:8443/p/a", "url.scheme": "https"}
+
+
+def test_instrument_httpx_missing_package_degrades(monkeypatch, caplog):
+    import builtins
+
+    from rss_mcp import telemetry
+
+    real_import = builtins.__import__
+
+    def blocked_import(name, *args, **kwargs):
+        if name.startswith("opentelemetry.instrumentation"):
+            raise ImportError(f"blocked for test: {name}")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", blocked_import)
+    monkeypatch.setattr(telemetry, "_httpx_instrumentor", None)
+    with caplog.at_level("WARNING"):
+        assert telemetry._instrument_httpx() is False
+    assert "opentelemetry-instrumentation-httpx is missing" in caplog.text
+
+
 def test_load_settings_otel_endpoint(monkeypatch):
     from rss_mcp.config import load_settings
 
