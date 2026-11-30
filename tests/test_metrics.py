@@ -9,6 +9,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from rss_mcp import __version__
 from rss_mcp.config import Settings
 from rss_mcp.db import connect, init_db
 from rss_mcp.metrics import render_from_settings, render_metrics
@@ -63,7 +64,7 @@ def test_render_reports_state_and_host_series(tmp_path):
 
     samples = _samples(body)
     assert samples["rss_mcp_up"] == 1
-    assert samples['rss_mcp_info{version="0.8.0",engine="sqlite"}'] == 1
+    assert samples[f'rss_mcp_info{{version="{__version__}",engine="sqlite"}}'] == 1
     assert samples['rss_mcp_subscriptions{state="ok"}'] == 1
     assert samples['rss_mcp_subscriptions{state="failing"}'] == 0
     assert samples['rss_mcp_entries{state="unread"}'] == 1

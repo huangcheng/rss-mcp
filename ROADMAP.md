@@ -119,6 +119,14 @@ Content guard: some feeds carry news or adult content that makes a downstream mo
 - **`hold_entry` / `release_entry`**: quarantine single entries or a whole digest `batch` (`"last"` for the most recent). Held entries disappear from every view and count, survive refetches, and are released explicitly. `get_digest` reports `withheld` counts only, never titles.
 - Held entries are in `server_status`, `rss_mcp_entries{state="held"}` and the export/import format.
 
+## 0.8.1 — released 2026-11-30
+
+Observability follow-ups from the OpenTelemetry review. Traces already covered every MCP message; the gaps were the requests that never reach the SDK, and the outbound fetches.
+
+- **Rejected requests leave a trace in the logs.** A 429 from the rate limiter and a 401 from bearer auth (also on `/metrics`) are a `WARNING` once a minute per client — hashed token or IP, path, limit. Neither path has a span, so the log line is the only evidence.
+- **Outbound fetches are traced.** Feed and article fetches get an httpx `GET` client span under `rss.feed_fetch` / `tools/call read_entry`. The URL is cut to scheme/host/port/path — query, fragment and userinfo never reach Tempo — and headers are never recorded. `opentelemetry-instrumentation-httpx` joins the `[otel]` extra; an image without it logs a warning and keeps the rest of tracing.
+- `docs/observability.md` documents `OTEL_RESOURCE_ATTRIBUTES` (no code needed) and the HTTP-tier blind spots: no span for `/healthz`, `/metrics`, the SSE `GET /mcp`, session teardown, 401 or 429 — by design.
+
 ## Not planned
 
 - Multi-user / OAuth / per-user databases (user decision 2026-11-19: single-user product).
