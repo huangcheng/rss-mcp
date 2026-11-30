@@ -127,6 +127,10 @@ Observability follow-ups from the OpenTelemetry review. Traces already covered e
 - **Outbound fetches are traced.** Feed and article fetches get an httpx `GET` client span under `rss.feed_fetch` / `tools/call read_entry`. The URL is cut to scheme/host/port/path — query, fragment and userinfo never reach Tempo — and headers are never recorded. `opentelemetry-instrumentation-httpx` joins the `[otel]` extra; an image without it logs a warning and keeps the rest of tracing.
 - `docs/observability.md` documents `OTEL_RESOURCE_ATTRIBUTES` (no code needed) and the HTTP-tier blind spots: no span for `/healthz`, `/metrics`, the SSE `GET /mcp`, session teardown, 401 or 429 — by design.
 
+## 0.8.2 — released 2026-11-30
+
+Dependency bumps only — the repo's first three Dependabot PRs: `pydantic` 2.14.3 → 2.14.4 (#3), GitHub Actions `actions/checkout` 4 → 7 (#2) and `astral-sh/setup-uv` 5 → 7 (#1). The two workflow bumps conflicted on adjacent `uses:` lines and were merged with both kept; CI ran green on the combined result before the release was cut. No code changes.
+
 ## Not planned
 
 - Multi-user / OAuth / per-user databases (user decision 2026-11-19: single-user product).
