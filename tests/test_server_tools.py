@@ -26,6 +26,8 @@ TOOL_NAMES = [
     "search_entries",
     "get_digest",
     "mark_entry",
+    "hold_entry",
+    "release_entry",
     "star_entry",
     "import_opml",
     "export_opml",
@@ -65,7 +67,7 @@ async def _ok(client: Client, name: str, arguments: dict | None = None) -> dict:
 
 
 @pytest.mark.asyncio
-async def test_tools_list_is_exactly_the_fifteen_tools_in_table_order(server_settings: Settings) -> None:
+async def test_tools_list_is_exactly_the_seventeen_tools_in_table_order(server_settings: Settings) -> None:
     # Drops a tool, renames one, or lists them in a different order.
     from rss_mcp.server import create_server
 

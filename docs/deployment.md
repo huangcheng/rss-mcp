@@ -132,4 +132,5 @@ rss-mcp import-db --in -       # stdin；--replace
 | `RSS_MCP_RATE_LIMIT_PER_MINUTE` | `120` | 每 token/IP 每分钟请求数（0 = 关闭） |
 | `RSS_MCP_OTEL_OTLP_ENDPOINT` | 空 | OTLP/HTTP traces 端点；需要 `[otel]` extra |
 | `RSS_MCP_METRICS_TOKEN` | 空 | `/metrics` 的 bearer；空 = 路由 404 |
+| `RSS_MCP_DEFAULT_EXCLUDE_TAGS` | 空 | 逗号分隔的标签；带这些标签的源默认不进入列表 / 搜索 / digest / 批量清扫，调用方传 `exclude_tags` 可覆盖 |
 | `RSS_MCP_LOG_FORMAT` | 空 | 设为 `json` 输出 JSON Lines 日志 |

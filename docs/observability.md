@@ -8,6 +8,11 @@
 - 默认人类可读行；`RSS_MCP_LOG_FORMAT=json` 切到每行一个 JSON 对象（写 stderr）。
 - 字段：`ts`（ISO 8601 UTC）、`level`、`logger`、`msg`；HTTP 请求附带 `http_method`/`http_path`/
   `mcp_method`/`mcp_name`；装了 OTel 时再附 `trace_id`/`span_id`。
+- 限流拒绝（429）记一条 `WARNING`：`client=` 是 token/IP 的哈希（不落原文），另附 `path` 与限额。
+  同一客户端每分钟最多记一条，日志量与它的请求速率无关；这条路径没有 span（见下方盲点），日志是唯一痕迹。
+- 鉴权失败（401）同样一条 `WARNING`，同一 caller 每分钟最多一条：`caller=` 是所出示 token 的截断哈希
+  （没带 token 则是 IP 哈希），另附 `path`。覆盖 `/mcp` 的 bearer 校验和 `/metrics` 的 token 校验。
+  经 Caddy 进容器后 client 都是 docker 网桥地址，所以「没带 token」的 401 实际是全局每分钟一条。
 - 常见查法：
 
 ```bash
@@ -26,7 +31,14 @@ RSS_MCP_OTEL_OTLP_ENDPOINT=http://tempo:4318/v1/traces
 - MCP SDK 的 `OpenTelemetryMiddleware` 给每个请求建 span（`gen_ai.*` 语义），并解析 W3C `traceparent`。
 - 自定义 span：`rss.feed_fetch`（属性 `rss.subscription.id`、`rss.feed.host`；**不记录完整 URL**，
   避免把 URL 里的凭证写进 trace）、`rss.refresh_all`（属性 `rss.round.*`）。
+- 出站 HTTP（抓 feed、抽正文）由 httpx 插桩生成 `GET` client span，嵌在 `rss.feed_fetch` /
+  `tools/call read_entry` 之下，带 `http.status_code`。**URL 只留 scheme/host/port/path**：query、fragment、
+  userinfo 全部去掉（feed 地址里的 token 不进 trace），请求头一律不记；`OTEL_PYTHON_HTTPX_DISABLED=true`
+  可单独关掉它。该包在 `[otel]` extra 里，镜像里没有时只打一条 WARNING，其余 traces 照常。
 - 关闭时零开销：没有 endpoint 就不装 provider。
+- 资源属性和采样走标准 `OTEL_*` 变量，不用改代码：容器里加
+  `OTEL_RESOURCE_ATTRIBUTES=deployment.environment=prod`，Tempo 里就能区分线上容器和本地 uvx；
+  `OTEL_TRACES_SAMPLER` 同理。这些不是 `RSS_MCP_*`，不在冻结面里。
 
 ## 3. 指标（`/metrics`，需设 token）
 
@@ -106,6 +118,10 @@ RSS_MCP_OTEL_OTLP_ENDPOINT=http://tempo:4318/v1/traces
 
 ## 已知的观测盲点
 
+- **HTTP 层没有 span。** SDK 中间件只包 JSON-RPC 消息，所以 `/healthz`、`/metrics`、SSE `GET /mcp`、
+  会话 `DELETE /mcp`、鉴权 401 和限流 429 都不进 trace。这是有意的：ASGI 自动插桩会让每个
+  `POST /mcp` 在 span metrics 里双计（HTTP span + 消息 span），还要再排除健康检查与抓取噪音。
+  401 和 429 走日志（见上），`/healthz` 走 `rss_mcp_up`。
 - 指标是**抓取时**的状态，看不到两次抓取之间的瞬时尖峰；需要时看 traces。
 - `duplicates_hidden` 只统计有 `duplicate_of` 的副本；跨源同 URL 但没有共同 keeper 的情况不计。
 - 日志轮转交给容器运行时（`json-file`，10MB × 3）；长期留存需要外部收集。

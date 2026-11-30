@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import socket
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit, urlunsplit
 
 import httpx
 
@@ -69,7 +69,18 @@ def validate_http_url(url: str, *, allow_private: bool = True) -> str:
     except ValueError as exc:
         raise ValueError("url has invalid port") from exc
     _check_hostname(_normalized_host(parts.hostname), allow_private=allow_private)
-    return cleaned
+    return _canonical(parts)
+
+
+def _canonical(parts: SplitResult) -> str:
+    """Fold spellings that name the same resource so subscriptions dedupe.
+
+    Scheme and host are case-insensitive and a fragment is never sent to the
+    server; paths and queries stay exactly as given because they are not.
+    """
+    userinfo, at, hostport = parts.netloc.rpartition("@")
+    netloc = userinfo + at + hostport.lower()
+    return urlunsplit((parts.scheme.lower(), netloc, parts.path, parts.query, ""))
 
 
 def is_public_url(url: str) -> bool:

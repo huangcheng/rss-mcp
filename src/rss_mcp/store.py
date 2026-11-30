@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -26,6 +28,8 @@ _ENTRY_COLUMNS = """
     e.fetched_at,
     e.enclosures,
     e.duplicate_of,
+    e.held,
+    e.held_reason,
     es.read_at,
     COALESCE(es.starred, 0) AS starred
 """
@@ -66,6 +70,7 @@ SELECT
           AND es.read_at IS NULL
           AND e.duplicate_of IS NULL
           AND e.filtered = 0
+          AND e.held = 0
           AND s.muted = 0
     ) AS unread_count
 FROM subscriptions AS s
@@ -87,6 +92,64 @@ def _clean_keywords(keywords: list[str] | None) -> list[str]:
     if not keywords:
         return []
     return [keyword.strip() for keyword in keywords if keyword.strip()]
+
+
+def _strip_nul(value: str | None) -> str | None:
+    # PostgreSQL text cannot hold NUL; one such byte from a feed or a caller
+    # would otherwise fail the whole write (and, for a feed, every refresh).
+    return value.replace("\x00", "") if value else value
+
+
+def _clean_tags(tags: list[str] | None) -> list[str]:
+    """Trim, drop blanks, and de-duplicate while keeping the caller's order."""
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for tag in tags or []:
+        text = (_strip_nul(tag) or "").strip()
+        if text and text not in seen:
+            seen.add(text)
+            cleaned.append(text)
+    return cleaned
+
+
+_HEADER_NAME = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+_HEADER_VALUE_FORBIDDEN = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
+
+
+def _clean_headers(headers: dict[str, str] | None) -> dict[str, str] | None:
+    """Reject names/values that cannot be sent (and could split a request)."""
+    if not headers:
+        return None
+    cleaned: dict[str, str] = {}
+    for name, value in headers.items():
+        key = name.strip()
+        if not _HEADER_NAME.match(key):
+            raise ValueError(f"invalid header name: {name!r}")
+        if _HEADER_VALUE_FORBIDDEN.search(value):
+            raise ValueError(f"invalid header value for {key}: control characters are not allowed")
+        cleaned[key] = value
+    return cleaned
+
+
+def _clean_user_agent(value: str | None) -> str | None:
+    if value is None:
+        return None
+    text = value.strip()
+    if _HEADER_VALUE_FORBIDDEN.search(text):
+        raise ValueError("invalid user_agent: control characters are not allowed")
+    return text or None
+
+
+def _clean_entry(item: EntryInput) -> EntryInput:
+    return replace(
+        item,
+        guid=_strip_nul(item.guid),
+        url=_strip_nul(item.url),
+        title=_strip_nul(item.title),
+        author=_strip_nul(item.author),
+        summary=_strip_nul(item.summary),
+        content=_strip_nul(item.content),
+    )
 
 
 def _clean_interval(value: int | None) -> int | None:
@@ -152,6 +215,8 @@ def _entry_from_row(row: Any) -> Entry:
         enclosures=json.loads(raw_enclosures) if raw_enclosures else [],
         snippet=row["snippet"] if "snippet" in keys else None,
         duplicate_of=row["duplicate_of"] if "duplicate_of" in keys else None,
+        held=bool(row["held"]) if "held" in keys else False,
+        held_reason=row["held_reason"] if "held_reason" in keys else None,
     )
 
 
@@ -222,7 +287,7 @@ class Store:
                  AND duplicate_of IN (
                      SELECT k.id FROM entries AS k
                      JOIN subscriptions AS s ON s.id = k.subscription_id
-                     WHERE k.filtered = 1 OR s.muted = 1
+                     WHERE k.filtered = 1 OR k.held = 1 OR s.muted = 1
                  )"""
         )
 
@@ -239,6 +304,7 @@ class Store:
                      AND e2.id < entries.id
                      AND e2.duplicate_of IS NULL
                      AND e2.filtered = 0
+                     AND e2.held = 0
                      AND s2.muted = 0
                      AND e2.subscription_id != entries.subscription_id
                )
@@ -252,6 +318,7 @@ class Store:
                      AND e2.id < entries.id
                      AND e2.duplicate_of IS NULL
                      AND e2.filtered = 0
+                     AND e2.held = 0
                      AND s2.muted = 0
                      AND e2.subscription_id != entries.subscription_id
                  )"""
@@ -346,7 +413,12 @@ class Store:
 
     def unread_counts(self, *, exclude_delivered: bool = False) -> dict[int, int]:
         """Visible unread entries per subscription, optionally skipping digests."""
-        clauses = ["es.read_at IS NULL", "e.duplicate_of IS NULL", "e.filtered = 0"]
+        clauses = [
+            "es.read_at IS NULL",
+            "e.duplicate_of IS NULL",
+            "e.filtered = 0",
+            "e.held = 0",
+        ]
         if exclude_delivered:
             clauses.append(
                 "NOT EXISTS (SELECT 1 FROM digest_deliveries AS d"
@@ -398,6 +470,7 @@ class Store:
                    (SELECT COUNT(*) FROM subscriptions) AS subscriptions,
                    (SELECT COUNT(*) FROM entries) AS entries,
                    (SELECT COUNT(*) FROM entries WHERE filtered = 1) AS entries_filtered,
+                   (SELECT COUNT(*) FROM entries WHERE held = 1) AS entries_held,
                    (SELECT COUNT(*) FROM entries WHERE duplicate_of IS NOT NULL)
                        AS entries_duplicates,
                    (SELECT COUNT(*) FROM entry_state WHERE starred = 1) AS entries_starred,
@@ -407,6 +480,7 @@ class Store:
                      WHERE es.read_at IS NULL
                        AND e.duplicate_of IS NULL
                        AND e.filtered = 0
+                       AND e.held = 0
                        AND NOT EXISTS (SELECT 1 FROM subscriptions AS ms
                                         WHERE ms.id = e.subscription_id AND ms.muted = 1))
                        AS entries_unread""",
@@ -466,6 +540,9 @@ class Store:
         fetch_interval: int | None = None,
     ) -> Subscription:
         normalized = validate_http_url(url, allow_private=True)
+        title = _strip_nul(title)
+        header_map = _clean_headers(headers)
+        agent = _clean_user_agent(user_agent)
         self._conn.execute(
             f"""INSERT {self._dialect.insert_ignore} INTO subscriptions
                    (url, title, tags, created_at, user_agent, headers,
@@ -474,10 +551,10 @@ class Store:
             (
                 normalized,
                 title,
-                json.dumps(tags or []),
+                json.dumps(_clean_tags(tags)),
                 _utc_now(),
-                user_agent,
-                json.dumps(headers) if headers else None,
+                agent,
+                json.dumps(header_map) if header_map else None,
                 int(muted),
                 json.dumps(_clean_keywords(include_keywords)),
                 json.dumps(_clean_keywords(exclude_keywords)),
@@ -566,16 +643,17 @@ class Store:
                 )
         if title is not None:
             assignments.append("title = ?")
-            params.append(title.strip() or None)
+            params.append((_strip_nul(title) or "").strip() or None)
         if tags is not None:
             assignments.append("tags = ?")
-            params.append(json.dumps(tags))
+            params.append(json.dumps(_clean_tags(tags)))
         if user_agent is not None:
             assignments.append("user_agent = ?")
-            params.append(user_agent.strip() or None)
+            params.append(_clean_user_agent(user_agent))
         if headers is not None:
+            header_map = _clean_headers(headers)
             assignments.append("headers = ?")
-            params.append(json.dumps(headers) if headers else None)
+            params.append(json.dumps(header_map) if header_map else None)
         if disabled is not None:
             assignments.append("disabled = ?")
             params.append(int(disabled))
@@ -730,6 +808,7 @@ class Store:
                  AND e.subscription_id != ?
                  AND e.duplicate_of IS NULL
                  AND e.filtered = 0
+                 AND e.held = 0
                  AND s.muted = 0
                  AND COALESCE(e.published_at, e.fetched_at) BETWEEN ? AND ?
                ORDER BY e.id LIMIT 1""",
@@ -791,7 +870,7 @@ class Store:
                 canonical_key(item.url, item.title),
                 int(_entry_filtered(include, exclude, item.title, item.summary)),
             )
-            for item in items
+            for item in (_clean_entry(raw) for raw in items)
         ]
         prior_flags = self._current_filtered_flags(subscription_id, [guid for _, guid, _, _ in prepared])
         for item, guid, key, filtered in prepared:
@@ -873,6 +952,18 @@ class Store:
         ).fetchall()
         return {row["guid"]: int(row["filtered"]) for row in rows}
 
+    def _exclude_tag_clauses(self, tags: list[str] | None) -> tuple[list[str], list[object]]:
+        """NOT-EXISTS clauses dropping entries from feeds that carry any given tag."""
+        clauses: list[str] = []
+        params: list[object] = []
+        for tag in dict.fromkeys(tags or []):
+            clauses.append(
+                "NOT EXISTS (SELECT 1 FROM subscriptions AS xs"
+                f" WHERE xs.id = e.subscription_id AND {self._dialect.tags_exists('xs')})"
+            )
+            params.append(tag)
+        return clauses, params
+
     def _tag_exists_clause(self) -> str:
         return (
             "EXISTS (SELECT 1 FROM subscriptions AS ts"
@@ -890,14 +981,19 @@ class Store:
         tag: str | None = None,
         starred: bool | None = None,
         hide_delivered_since: str | None = None,
+        exclude_tags: list[str] | None = None,
+        held_only: bool = False,
     ) -> list[Entry]:
         clauses: list[str] = []
         params: list[object] = []
         if not include_duplicates:
             clauses.append("e.duplicate_of IS NULL")
-        # Keyword-filtered entries stay hidden everywhere, even for an explicit
-        # subscription; muted subscriptions only drop out of aggregate views.
+        # Keyword-filtered and held entries stay hidden everywhere, even for an
+        # explicit subscription (held_only is the one way to review the held
+        # ones); muted subscriptions and excluded tags only drop out of
+        # aggregate views.
         clauses.append("e.filtered = 0")
+        clauses.append("e.held = 1" if held_only else "e.held = 0")
         if subscription_id is not None:
             clauses.append("e.subscription_id = ?")
             params.append(subscription_id)
@@ -906,6 +1002,9 @@ class Store:
                 "NOT EXISTS (SELECT 1 FROM subscriptions AS ms"
                 " WHERE ms.id = e.subscription_id AND ms.muted = 1)"
             )
+            excluded, excluded_params = self._exclude_tag_clauses(exclude_tags)
+            clauses.extend(excluded)
+            params.extend(excluded_params)
         if tag is not None:
             clauses.append(self._tag_exists_clause())
             params.append(tag)
@@ -987,12 +1086,15 @@ class Store:
         include_duplicates: bool = False,
         tag: str | None = None,
         since: str | None = None,
+        exclude_tags: list[str] | None = None,
+        held_only: bool = False,
     ) -> list[Entry]:
         extra_clauses: list[str] = []
         extra_params: list[Any] = []
         if not include_duplicates:
             extra_clauses.append("e.duplicate_of IS NULL")
         extra_clauses.append("e.filtered = 0")
+        extra_clauses.append("e.held = 1" if held_only else "e.held = 0")
         if subscription_id is not None:
             extra_clauses.append("e.subscription_id = ?")
             extra_params.append(subscription_id)
@@ -1001,6 +1103,9 @@ class Store:
                 "NOT EXISTS (SELECT 1 FROM subscriptions AS ms"
                 " WHERE ms.id = e.subscription_id AND ms.muted = 1)"
             )
+            excluded, excluded_params = self._exclude_tag_clauses(exclude_tags)
+            extra_clauses.extend(excluded)
+            extra_params.extend(excluded_params)
         if tag is not None:
             extra_clauses.append(self._tag_exists_clause())
             extra_params.append(tag)
@@ -1032,6 +1137,7 @@ class Store:
         tag: str | None = None,
         before: str | None = None,
         read: bool = True,
+        exclude_tags: list[str] | None = None,
     ) -> int:
         """Sweep-mark entries read (or unread) without enumerating ids.
 
@@ -1049,6 +1155,11 @@ class Store:
         if before is not None:
             clauses.append("COALESCE(e.published_at, e.fetched_at) < ?")
             params.append(before)
+        # Feeds withheld from aggregate views were never shown, so a catch-up
+        # sweep must not mark them read on the reader's behalf.
+        for excluded_tag in dict.fromkeys(exclude_tags or []):
+            clauses.append(f"NOT ({self._dialect.tags_exists('s')})")
+            params.append(excluded_tag)
         return self._mark_sweep(clauses, params, read=read)
 
     def _mark_sweep(self, clauses: list[str], params: list[object], *, read: bool) -> int:
@@ -1067,6 +1178,59 @@ class Store:
         )
         self._conn.commit()
         return cursor.rowcount
+
+    def hold_entries(self, entry_ids: list[int], reason: str | None = None) -> int:
+        """Withhold entries from digest/list/search/unread without deleting them.
+
+        A held entry survives refetches (the upsert never touches the flag) and
+        stays readable by id; `release_entries` undoes it.
+        """
+        return self._set_held(entry_ids, True, (_strip_nul(reason) or "").strip() or None)
+
+    def release_entries(self, entry_ids: list[int]) -> int:
+        return self._set_held(entry_ids, False, None)
+
+    def _set_held(self, entry_ids: list[int], held: bool, reason: str | None) -> int:
+        self.begin_batch()
+        changed = 0
+        for entry_id in dict.fromkeys(entry_ids):
+            cursor = self._conn.execute(
+                "UPDATE entries SET held = ?, held_reason = ? WHERE id = ? AND held = ?",
+                (int(held), reason, entry_id, int(not held)),
+            )
+            changed += max(cursor.rowcount, 0)
+        self._conn.commit()
+        if changed:
+            # A held keeper must not shadow visible copies; a released one may
+            # become the keeper again.
+            self._release_shadowed_keepers()
+            self._conn.commit()
+            self._reelect_keepers()
+        return changed
+
+    def delivery_batch_ids(self, batch: str) -> list[int]:
+        """Entry ids a digest handed out together; "last" is the newest delivery."""
+        if batch == "last":
+            rows = self._conn.execute(
+                "SELECT entry_id FROM digest_deliveries WHERE delivered_at ="
+                " (SELECT MAX(delivered_at) FROM digest_deliveries)",
+                (),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT entry_id FROM digest_deliveries WHERE delivered_at = ?",
+                (batch,),
+            ).fetchall()
+        return [int(row["entry_id"]) for row in rows]
+
+    def held_counts(self) -> dict[int, int]:
+        """Held entries per subscription."""
+        rows = self._conn.execute(
+            "SELECT subscription_id AS sid, COUNT(*) AS n FROM entries"
+            " WHERE held = 1 GROUP BY subscription_id",
+            (),
+        ).fetchall()
+        return {int(row["sid"]): int(row["n"]) for row in rows}
 
     def set_starred(self, entry_ids: list[int], starred: bool) -> int:
         self.begin_batch()
@@ -1111,12 +1275,12 @@ class Store:
     def update_entry_content(self, entry_id: int, content: str) -> None:
         self._conn.execute(
             "UPDATE entries SET content = ? WHERE id = ?",
-            (content, entry_id),
+            (_strip_nul(content), entry_id),
         )
         self._conn.commit()
 
     def set_title_if_empty(self, subscription_id: int, title: str) -> None:
-        cleaned = title.strip()
+        cleaned = (_strip_nul(title) or "").strip()
         if not cleaned:
             return
         self._conn.execute(

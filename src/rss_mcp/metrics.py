@@ -91,6 +91,7 @@ def render_metrics(
         ("unread", "unread"),
         ("starred", "starred"),
         ("filtered", "filtered"),
+        ("held", "held"),
         ("duplicates_hidden", "duplicates_hidden"),
     ):
         parts.append(f'rss_mcp_entries{{state="{state}"}} {database[key]}')

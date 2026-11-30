@@ -239,6 +239,7 @@ def status_payload(
             "unread": counts["entries_unread"],
             "starred": counts["entries_starred"],
             "filtered": counts["entries_filtered"],
+            "held": counts["entries_held"],
             "duplicates_hidden": counts["entries_duplicates"],
         },
         "feeds": health,

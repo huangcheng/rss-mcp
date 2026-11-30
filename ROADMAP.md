@@ -102,6 +102,31 @@ now on rather than written after the fact:
 - `docs/` covers tools, deployment and observability; `docs/README.md` is the index.
 - Remaining: MCP protocol revision tracking (currently follows the SDK).
 
+## 0.7.2 — released 2026-11-30
+
+Primitive audit: every tool, resource and prompt was swept with hostile and malformed input on SQLite and PostgreSQL (`tests/test_tool_contracts.py`).
+
+- **Response size**: list-style payloads (`list_entries`, `search_entries`, `get_digest`, `rss://entries/unread`) cap `summary` at ~1500 characters. Feeds that put whole articles in the summary made ten search hits ~180 KB, past the MCP client's 1 MiB event limit at 50 results. `read_entry` still returns everything.
+- **No more nameless errors**: ids beyond 64 bits answer "not found" (SQLite raised `OverflowError`); `replay_days` above 36500 is a clear error (was `OverflowError`); NUL bytes in search queries, titles, tags or feed items no longer fail PostgreSQL writes or searches.
+- **Input that stored fine and broke later**: header names/values and `user_agent` with control characters are rejected up front; tags are trimmed and de-duplicated; subscription URLs are normalized (scheme/host case, `#fragment`) so one feed cannot be subscribed twice.
+- **Clearer contracts**: `discover_feed` explains an unusable URL instead of returning no candidates; every tool carries MCP annotations (read-only / destructive / idempotent / open-world); the `daily-digest` prompt tolerates non-numeric arguments and quotes `tag`.
+
+## 0.8.0 — released 2026-11-30
+
+Content guard: some feeds carry news or adult content that makes a downstream model provider reject the whole request (DashScope `data_inspection_failed`), and a rejected digest stays in the conversation, so every later turn fails too.
+
+- **`exclude_tags`** on `list_entries`, `search_entries`, `get_digest` and `mark_entry`, with a server default (`RSS_MCP_DEFAULT_EXCLUDE_TAGS`). Naming a feed or the tag itself opts back in; sweeps never mark withheld feeds read.
+- **`hold_entry` / `release_entry`**: quarantine single entries or a whole digest `batch` (`"last"` for the most recent). Held entries disappear from every view and count, survive refetches, and are released explicitly. `get_digest` reports `withheld` counts only, never titles.
+- Held entries are in `server_status`, `rss_mcp_entries{state="held"}` and the export/import format.
+
+## 0.8.1 — released 2026-11-30
+
+Observability follow-ups from the OpenTelemetry review. Traces already covered every MCP message; the gaps were the requests that never reach the SDK, and the outbound fetches.
+
+- **Rejected requests leave a trace in the logs.** A 429 from the rate limiter and a 401 from bearer auth (also on `/metrics`) are a `WARNING` once a minute per client — hashed token or IP, path, limit. Neither path has a span, so the log line is the only evidence.
+- **Outbound fetches are traced.** Feed and article fetches get an httpx `GET` client span under `rss.feed_fetch` / `tools/call read_entry`. The URL is cut to scheme/host/port/path — query, fragment and userinfo never reach Tempo — and headers are never recorded. `opentelemetry-instrumentation-httpx` joins the `[otel]` extra; an image without it logs a warning and keeps the rest of tracing.
+- `docs/observability.md` documents `OTEL_RESOURCE_ATTRIBUTES` (no code needed) and the HTTP-tier blind spots: no span for `/healthz`, `/metrics`, the SSE `GET /mcp`, session teardown, 401 or 429 — by design.
+
 ## Not planned
 
 - Multi-user / OAuth / per-user databases (user decision 2026-11-19: single-user product).

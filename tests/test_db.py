@@ -65,6 +65,8 @@ def test_init_db_creates_tables(tmp_path: Path) -> None:
         "canonical_url",
         "duplicate_of",
         "filtered",
+        "held",
+        "held_reason",
     ]
     assert columns("entry_state") == ["entry_id", "read_at", "starred"]
 

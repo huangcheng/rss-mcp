@@ -47,6 +47,8 @@ class Settings:
     rate_limit_per_minute: int = 120
     otel_otlp_endpoint: str | None = None
     metrics_token: str | None = None
+    # Tags whose feeds are withheld from aggregate views unless a caller opts in.
+    default_exclude_tags: tuple[str, ...] = ()
 
     def tokens(self) -> list[str]:
         combined = list(self.auth_tokens)
@@ -87,4 +89,11 @@ def load_settings() -> Settings:
         rate_limit_per_minute=max(0, _int_env("RSS_MCP_RATE_LIMIT_PER_MINUTE", 120)),
         otel_otlp_endpoint=(os.environ.get("RSS_MCP_OTEL_OTLP_ENDPOINT") or "").strip() or None,
         metrics_token=(os.environ.get("RSS_MCP_METRICS_TOKEN") or "").strip() or None,
+        default_exclude_tags=tuple(
+            dict.fromkeys(
+                part.strip()
+                for part in (os.environ.get("RSS_MCP_DEFAULT_EXCLUDE_TAGS") or "").split(",")
+                if part.strip()
+            )
+        ),
     )

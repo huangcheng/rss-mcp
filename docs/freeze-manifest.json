@@ -416,6 +416,26 @@
               ],
               "default": null,
               "title": "Starred"
+            },
+            "exclude_tags": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Exclude Tags"
+            },
+            "held_only": {
+              "default": false,
+              "title": "Held Only",
+              "type": "boolean"
             }
           },
           "title": "list_entriesArguments"
@@ -513,6 +533,26 @@
               ],
               "default": null,
               "title": "Since"
+            },
+            "exclude_tags": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Exclude Tags"
+            },
+            "held_only": {
+              "default": false,
+              "title": "Held Only",
+              "type": "boolean"
             }
           },
           "required": [
@@ -581,6 +621,21 @@
               "default": false,
               "title": "Mark Read",
               "type": "boolean"
+            },
+            "exclude_tags": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Exclude Tags"
             }
           },
           "title": "get_digestArguments"
@@ -651,9 +706,91 @@
               "default": false,
               "title": "All",
               "type": "boolean"
+            },
+            "exclude_tags": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Exclude Tags"
             }
           },
           "title": "mark_entryArguments"
+        }
+      },
+      {
+        "name": "hold_entry",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "entry_ids": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "integer"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Entry Ids"
+            },
+            "batch": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Batch"
+            },
+            "reason": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Reason"
+            }
+          },
+          "title": "hold_entryArguments"
+        }
+      },
+      {
+        "name": "release_entry",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "entry_ids": {
+              "items": {
+                "type": "integer"
+              },
+              "title": "Entry Ids",
+              "type": "array"
+            }
+          },
+          "required": [
+            "entry_ids"
+          ],
+          "title": "release_entryArguments"
         }
       },
       {
@@ -758,7 +895,8 @@
     "RSS_MCP_RATE_LIMIT_PER_MINUTE",
     "RSS_MCP_OTEL_OTLP_ENDPOINT",
     "RSS_MCP_METRICS_TOKEN",
-    "RSS_MCP_LOG_FORMAT"
+    "RSS_MCP_LOG_FORMAT",
+    "RSS_MCP_DEFAULT_EXCLUDE_TAGS"
   ],
   "metrics": [
     "rss_mcp_up",
