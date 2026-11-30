@@ -46,11 +46,13 @@
 
 | 工具 | 参数 |
 |---|---|
-| `list_entries` | `subscription_id`, `unread_only`, `limit`, `since`, `include_duplicates`, `tag`, `starred` |
-| `search_entries` * | `query*`, `subscription_id`, `unread_only`, `limit`, `include_duplicates`, `tag`, `since` |
+| `list_entries` | `subscription_id`, `unread_only`, `limit`, `since`, `include_duplicates`, `tag`, `starred`, `exclude_tags`, `held_only` |
+| `search_entries` * | `query*`, `subscription_id`, `unread_only`, `limit`, `include_duplicates`, `tag`, `since`, `exclude_tags`, `held_only` |
 | `read_entry` * | `entry_id*`, `fetch_full`, `mark_read` |
-| `get_digest` | `since`, `tag`, `max_entries`, `per_feed`, `include_delivered`, `replay_days`, `mark_read` |
-| `mark_entry` | `entry_ids`, `subscription_id`, `read`, `tag`, `before`, `all` |
+| `get_digest` | `since`, `tag`, `max_entries`, `per_feed`, `include_delivered`, `replay_days`, `mark_read`, `exclude_tags` |
+| `mark_entry` | `entry_ids`, `subscription_id`, `read`, `tag`, `before`, `all`, `exclude_tags` |
+| `hold_entry` | `entry_ids`, `batch`, `reason` |
+| `release_entry` * | `entry_ids*` |
 | `star_entry` * | `entry_ids*`, `starred` |
 
 - `list_entries` / `search_entries` 默认不含正文（`content=None`），正文只在 `read_entry` 返回。
@@ -65,6 +67,15 @@
   - 响应里的 `delivered` / `marked_read` / `pending` 分别是本次条数、本次标记数、剩余未投递未读数
 - `mark_entry` 的批量清扫（`tag` / `before` / `all`）**不碰星标条目**；要改星标条目必须用 `entry_ids`。
 - `read_entry(fetch_full=true)` 会在线抓原文并用 readability 抽正文；`mark_read=true` 顺手标记已读。
+
+### 内容拦截：`exclude_tags` 与 hold
+
+下游模型（如 DashScope 的输入审核）会因为一条敏感新闻拒绝整个请求，而且被拒的 digest 留在对话里，之后每一轮都会再被拒。两个杠杆：
+
+- **按标签排除整个源**：给源打上标签（如 `sensitive`），`list_entries` / `search_entries` / `get_digest` / `mark_entry` 的 `exclude_tags` 就会跳过这些源。服务端用 `RSS_MCP_DEFAULT_EXCLUDE_TAGS=sensitive` 设默认值；调用方传 `exclude_tags=[]` 表示不排除，传别的列表表示覆盖默认值。指定 `subscription_id`，或 `tag` 恰好是被排除的标签，视为显式选择，不排除。`mark_entry` 的批量清扫同样跳过被排除的源，所以"全部标已读"不会悄悄吞掉没看过的敏感内容。
+- **按条目 hold**：`hold_entry` 把条目隔离出所有列表、搜索、digest、未读数和资源（`read_entry` 仍可按 id 读，`held_only=true` 可列出）。传 `entry_ids`，或 `batch`（`get_digest` 响应里的 `batch`，或 `"last"` = 最近一次投递）把整次 digest 一起 hold。hold 在重新抓取后依然有效，`release_entry` 解除。
+- `get_digest` 响应里的 `withheld` 只给计数（`held_entries`、`excluded_feeds`、`excluded_tags`），不含标题，所以 agent 能知道有内容被留下，又不会把它带回上下文。
+- 推荐的 agent 恢复流程：模型端返回审核错误（如 `data_inspection_failed`）→ 从对话里丢掉那次 `get_digest` 的结果 → `hold_entry(batch="last")` → 重试一次。
 
 `rss://entries/unread` 返回未读列表；读状态变化（`read_entry` / `mark_entry` / `get_digest(mark_read=true)`）
 会推送更新。

@@ -1,6 +1,6 @@
 # rss-mcp
 
-Agent-only MCP server for RSS and Atom. A host drives it over stdio (default) or Streamable HTTP. There is no GUI, TUI, or interactive CLI. Subscriptions, cached entries, unread state, and full-text search live in one local SQLite file. Fifteen tools, two read-only resources, one prompt, and live update notifications; no MCP Apps.
+Agent-only MCP server for RSS and Atom. A host drives it over stdio (default) or Streamable HTTP. There is no GUI, TUI, or interactive CLI. Subscriptions, cached entries, unread state, and full-text search live in one local SQLite file. Seventeen tools, two read-only resources, one prompt, and live update notifications; no MCP Apps.
 
 Protocol: [MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28) (stdio or Streamable HTTP; tools + resources) via the official Python SDK v2 (`mcp` ≥ 2.3).
 
@@ -164,6 +164,7 @@ The container binds `0.0.0.0` internally (required for port mapping), so set `RS
 | `RSS_MCP_REFRESH_INTERVAL` | unset (no background refresh; seconds when set) |
 | `RSS_MCP_DISABLE_AFTER_FAILURES` | `5` (`0` never auto-disable) |
 | `RSS_MCP_RETENTION_DAYS` | unset (keep entries forever) |
+| `RSS_MCP_DEFAULT_EXCLUDE_TAGS` | unset; comma-separated tags (e.g. `sensitive`) whose feeds are left out of `list_entries`, `search_entries`, `get_digest`, `mark_entry` sweeps and `rss://entries/unread` unless the caller passes `exclude_tags` itself |
 | `RSS_MCP_LOG_FORMAT` | unset (human-readable logs); `json` writes one JSON object per line to stderr, with `trace_id`/`span_id` when OTel is on and `mcp_method`/`mcp_name` for HTTP requests |
 | `RSS_MCP_METRICS_TOKEN` | unset (`/metrics` disabled; set it to enable a bearer-protected scrape endpoint) |
 | `RSS_MCP_RATE_LIMIT_PER_MINUTE` | `120` (`0` disables; HTTP only) |
@@ -195,6 +196,7 @@ Both engines implement the same behavior: subscriptions, entries, read/star stat
 - `search_entries` — Full-text search over cached title, summary, and content, bm25-ranked with a plain-text match `snippet` (bodies omitted; use `read_entry` for full text). Filter by `tag` or `since` (ISO 8601). Duplicates, filtered entries, and muted feeds are excluded exactly like `list_entries`.
 - `get_digest` — One-call unread briefing; repeated calls show only entries no earlier digest handed out (`include_delivered=true` returns everything, `replay_days=N` re-offers items last delivered more than N days ago, `mark_read=true` marks exactly what was returned, sparing starred entries): per-subscription unread groups plus the most recent unread entries (deduped, mute/filter-aware, bodies omitted), scoped by `tag`/`since`/`max_entries`. `per_feed` (default 3) caps each source's contribution so high-volume feeds cannot monopolize the list. Pair with `read_entry` and `mark_entry` catch-up.
 - `mark_entry` — Mark entries read/unread by `entry_ids`, a whole `subscription_id`, a `tag`, entries published `before` an ISO 8601 timestamp, or the whole library with `all=true` (catch-up). Sweeps skip starred entries; use `entry_ids` to change those. Unknown ids are skipped.
+- `hold_entry` / `release_entry` — Quarantine entries (by `entry_ids`, or a whole `get_digest` `batch`, or `"last"`) that a downstream model rejects; held entries vanish from every list, search, digest and unread count until released.
 - `star_entry` — Star (pin) entries. Starred entries are spared by catch-up sweeps and retention pruning.
 - `import_opml` — Add each OPML feed, preserving folder names as tags. Existing URLs are skipped.
 - `export_opml` — Export subscriptions as an OPML document, grouped by first tag.

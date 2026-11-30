@@ -69,6 +69,26 @@ _MAX_REPLAY_DAYS = 36_500
 _SUMMARY_PREVIEW_CHARS = 1500
 
 
+def _effective_excludes(
+    settings: Settings,
+    exclude_tags: list[str] | None,
+    *,
+    tag: str | None = None,
+    subscription_id: int | None = None,
+) -> list[str]:
+    """Which feed tags an aggregate view withholds.
+
+    None means "the server default"; a list (even empty) replaces it. A caller
+    that names a feed or asks for a tag outright has opted in, so neither
+    subscription_id nor the requested tag is ever withheld.
+    """
+    if subscription_id is not None:
+        return []
+    chosen = list(settings.default_exclude_tags) if exclude_tags is None else exclude_tags
+    cleaned = [t.strip() for t in chosen if t and t.strip()]
+    return [t for t in dict.fromkeys(cleaned) if t != tag]
+
+
 def _row_id(value: int) -> int:
     return value if 0 <= value <= _MAX_ROW_ID else -1
 
@@ -680,6 +700,7 @@ async def _assemble_digest(
     include_delivered: bool = False,
     replay_days: int | None = None,
     mark_read: bool = False,
+    exclude_tags: list[str] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Digest assembly shared by the get_digest tool and `rss-mcp digest`.
 
@@ -692,7 +713,10 @@ async def _assemble_digest(
         raise ToolError(f"replay_days must be at most {_MAX_REPLAY_DAYS}")
     limit = _limit(app.settings, max_entries)
     cap = max(1, min(per_feed, limit))
-    active = [sub for sub in app.store.list_subscriptions(tag=tag) if not sub.muted]
+    excluded = set(_effective_excludes(app.settings, exclude_tags, tag=tag))
+    candidates = [sub for sub in app.store.list_subscriptions(tag=tag) if not sub.muted]
+    active = [sub for sub in candidates if not (excluded & set(sub.tags))]
+    withheld_feeds = len(candidates) - len(active)
     # Cutoff for hiding already-delivered entries: None disables the filter,
     # "" hides every delivery, otherwise only deliveries newer than the replay
     # window are hidden.
@@ -734,7 +758,9 @@ async def _assemble_digest(
         taken_articles.add(article)
         per_feed_counts[entry.subscription_id] = per_feed_counts.get(entry.subscription_id, 0) + 1
         entries.append(entry)
+    batch: str | None = None
     if entries:
+        batch = _utc_now()
         # Record every pool row whose article was handed out, not just the rows
         # returned: a duplicate copy that lost the assembly dedupe would
         # otherwise resurface as the same article on the next call.
@@ -747,6 +773,7 @@ async def _assemble_digest(
                 in delivered_articles
             ],
             refresh=replay_days is not None,
+            when=batch,
         )
     marked = 0
     if mark_read:
@@ -768,6 +795,16 @@ async def _assemble_digest(
         "since": since,
         "delivered": len(entries),
         "marked_read": marked,
+        "batch": batch,
+        "withheld": {
+            "held_entries": sum(
+                count
+                for subscription_id, count in app.store.held_counts().items()
+                if subscription_id in visible
+            ),
+            "excluded_feeds": withheld_feeds,
+            "excluded_tags": sorted(excluded),
+        },
         "pending": pending,
         "total_unread": sum(sub.unread_count for sub in active),
         "subscriptions": [
@@ -837,7 +874,11 @@ def create_server(settings: Settings | None = None) -> MCPServer:
     )
     async def unread_entries_resource() -> str:
         app = _resource_app()
-        rows = app.store.list_entries(unread_only=True, limit=app.settings.max_limit)
+        rows = app.store.list_entries(
+            unread_only=True,
+            limit=app.settings.max_limit,
+            exclude_tags=_effective_excludes(app.settings, None),
+        )
         return json.dumps(
             {"entries": [_entry_payload(row, full=False) for row in rows]},
             ensure_ascii=False,
@@ -1013,9 +1054,11 @@ def create_server(settings: Settings | None = None) -> MCPServer:
         include_duplicates: bool = False,
         tag: str | None = None,
         starred: bool | None = None,
+        exclude_tags: list[str] | None = None,
+        held_only: bool = False,
         *, ctx: Context,
     ) -> dict[str, Any]:
-        """List cached entries (bodies omitted). Cross-feed duplicates are hidden unless include_duplicates is set. Filter by tag or starred state. since accepts an ISO 8601 timestamp. Limit falls back to the server default and is clamped."""
+        """List cached entries (bodies omitted). Cross-feed duplicates are hidden unless include_duplicates is set. Filter by tag or starred state. since accepts an ISO 8601 timestamp. Limit falls back to the server default and is clamped. Aggregate views (no subscription_id) withhold feeds carrying any exclude_tags tag; omit it for the server default, pass [] to withhold nothing. Held entries (see hold_entry) are hidden; held_only=true lists only those."""
         app = _app(ctx)
         if since is not None:
             since = _normalize_iso_timestamp(since, param="since")
@@ -1027,6 +1070,10 @@ def create_server(settings: Settings | None = None) -> MCPServer:
             include_duplicates=include_duplicates,
             tag=tag,
             starred=starred,
+            exclude_tags=_effective_excludes(
+                app.settings, exclude_tags, tag=tag, subscription_id=subscription_id
+            ),
+            held_only=held_only,
         )
         return {"entries": [_entry_payload(row, full=False) for row in rows]}
 
@@ -1066,9 +1113,11 @@ def create_server(settings: Settings | None = None) -> MCPServer:
         include_duplicates: bool = False,
         tag: str | None = None,
         since: str | None = None,
+        exclude_tags: list[str] | None = None,
+        held_only: bool = False,
         *, ctx: Context,
     ) -> dict[str, Any]:
-        """Full-text search over cached title, summary, and content, ranked by bm25 with a plain-text match snippet. Filter by tag or since (ISO 8601). Cross-feed duplicates are hidden unless include_duplicates is set. Omits entry bodies; use read_entry for full content."""
+        """Full-text search over cached title, summary, and content, ranked by bm25 with a plain-text match snippet. Filter by tag or since (ISO 8601). Cross-feed duplicates are hidden unless include_duplicates is set. Omits entry bodies; use read_entry for full content. exclude_tags and held_only behave as in list_entries."""
         app = _app(ctx)
         if since is not None:
             since = _normalize_iso_timestamp(since, param="since")
@@ -1080,6 +1129,10 @@ def create_server(settings: Settings | None = None) -> MCPServer:
             include_duplicates=include_duplicates,
             tag=tag,
             since=since,
+            exclude_tags=_effective_excludes(
+                app.settings, exclude_tags, tag=tag, subscription_id=subscription_id
+            ),
+            held_only=held_only,
         )
         return {"entries": [_entry_payload(row, full=False) for row in rows]}
 
@@ -1092,9 +1145,10 @@ def create_server(settings: Settings | None = None) -> MCPServer:
         include_delivered: bool = False,
         replay_days: int | None = None,
         mark_read: bool = False,
+        exclude_tags: list[str] | None = None,
         *, ctx: Context,
     ) -> dict[str, Any]:
-        """One-call unread briefing: per-subscription unread groups plus the most recent unread entries (deduped, mute- and filter-aware, bodies omitted; since accepts ISO 8601). per_feed caps each source's contribution (default 3) so high-volume feeds cannot monopolize the list. Entries already returned by an earlier digest are skipped so repeated calls show what is new; set include_delivered or replay_days=N to see them again, and mark_read=True to mark exactly what this digest returned as read (starred entries are kept). Follow up with read_entry for detail."""
+        """One-call unread briefing: per-subscription unread groups plus the most recent unread entries (deduped, mute- and filter-aware, bodies omitted; since accepts ISO 8601). per_feed caps each source's contribution (default 3) so high-volume feeds cannot monopolize the list. Entries already returned by an earlier digest are skipped so repeated calls show what is new; set include_delivered or replay_days=N to see them again, and mark_read=True to mark exactly what this digest returned as read (starred entries are kept). Feeds carrying an exclude_tags tag (server default when omitted; [] withholds nothing) and held entries are left out; the withheld object counts them without naming them. batch identifies this delivery for hold_entry. Follow up with read_entry for detail."""
         app = _app(ctx)
         if since is not None:
             since = _normalize_iso_timestamp(since, param="since")
@@ -1107,6 +1161,7 @@ def create_server(settings: Settings | None = None) -> MCPServer:
             include_delivered=include_delivered,
             replay_days=replay_days,
             mark_read=mark_read,
+            exclude_tags=exclude_tags,
         )
         if marked:
             await _notify(app, _UNREAD_URI, _SUBSCRIPTIONS_URI)
@@ -1120,9 +1175,10 @@ def create_server(settings: Settings | None = None) -> MCPServer:
         tag: str | None = None,
         before: str | None = None,
         all: bool = False,
+        exclude_tags: list[str] | None = None,
         *, ctx: Context,
     ) -> dict[str, Any]:
-        """Mark entries read or unread: by id list, a whole subscription, a tag, entries published before an ISO 8601 timestamp, or the whole library with all=True (catch-up). Unknown ids are skipped. Subscription/tag/before/all sweeps skip starred entries; use entry_ids to change those."""
+        """Mark entries read or unread: by id list, a whole subscription, a tag, entries published before an ISO 8601 timestamp, or the whole library with all=True (catch-up). Unknown ids are skipped. Subscription/tag/before/all sweeps skip starred entries; use entry_ids to change those. tag/before/all sweeps skip feeds carrying an exclude_tags tag (server default when omitted; [] sweeps everything), since those were never shown."""
         app = _app(ctx)
         has_ids = bool(entry_ids)
         if before is not None:
@@ -1131,7 +1187,12 @@ def create_server(settings: Settings | None = None) -> MCPServer:
         if (has_ids or subscription_id is not None) and sweep:
             raise ToolError("tag/before/all cannot be combined with entry_ids or subscription_id")
         if sweep:
-            updated = app.store.mark_entries_bulk(tag=tag, before=before, read=read)
+            updated = app.store.mark_entries_bulk(
+                tag=tag,
+                before=before,
+                read=read,
+                exclude_tags=_effective_excludes(app.settings, exclude_tags, tag=tag),
+            )
         elif subscription_id is not None:
             if app.store.get_subscription(_row_id(subscription_id)) is None:
                 raise ToolError(f"subscription not found: {subscription_id}")
@@ -1145,6 +1206,34 @@ def create_server(settings: Settings | None = None) -> MCPServer:
         if updated:
             await _notify(app, _UNREAD_URI, _SUBSCRIPTIONS_URI)
         return {"updated": updated}
+
+    @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False))
+    async def hold_entry(
+        entry_ids: list[int] | None = None,
+        batch: str | None = None,
+        reason: str | None = None,
+        *, ctx: Context,
+    ) -> dict[str, Any]:
+        """Withhold entries from digest, list, search and unread counts without deleting them (a refetch does not undo it). Use it when a downstream model or content filter rejects something a feed delivered: pass entry_ids, or batch (the batch value of a get_digest response, or "last" for the most recent delivery) to hold everything that digest handed out. reason is a short note. read_entry still opens a held entry; list_entries(held_only=true) reviews them; release_entry undoes it. Exactly one of entry_ids and batch is required."""
+        app = _app(ctx)
+        if bool(entry_ids) == bool(batch):
+            raise ToolError("provide exactly one of entry_ids or batch")
+        ids = _row_ids(entry_ids) if entry_ids else app.store.delivery_batch_ids(batch.strip())
+        if batch and not ids:
+            raise ToolError(f"no entries were delivered in batch: {batch}")
+        held = app.store.hold_entries(ids, reason)
+        if held:
+            await _notify(app, _UNREAD_URI, _SUBSCRIPTIONS_URI)
+        return {"held": held, "matched": len(ids)}
+
+    @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False))
+    async def release_entry(entry_ids: list[int], *, ctx: Context) -> dict[str, Any]:
+        """Undo hold_entry so the entries appear in digests, lists and search again. Unknown or not-held ids are skipped."""
+        app = _app(ctx)
+        released = app.store.release_entries(_row_ids(entry_ids))
+        if released:
+            await _notify(app, _UNREAD_URI, _SUBSCRIPTIONS_URI)
+        return {"released": released}
 
     @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False))
     async def star_entry(

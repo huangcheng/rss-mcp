@@ -40,6 +40,8 @@ CREATE TABLE IF NOT EXISTS entries (
     canonical_url TEXT,
     duplicate_of INTEGER REFERENCES entries(id) ON DELETE SET NULL,
     filtered INTEGER NOT NULL DEFAULT 0,
+    held INTEGER NOT NULL DEFAULT 0,
+    held_reason TEXT,
     UNIQUE (subscription_id, guid)
 );
 
@@ -139,6 +141,12 @@ MIGRATIONS = (
         "filtered",
         "ALTER TABLE entries ADD COLUMN filtered INTEGER NOT NULL DEFAULT 0",
     ),
+    (
+        "entries",
+        "held",
+        "ALTER TABLE entries ADD COLUMN held INTEGER NOT NULL DEFAULT 0",
+    ),
+    ("entries", "held_reason", "ALTER TABLE entries ADD COLUMN held_reason TEXT"),
     (
         "subscriptions",
         "fetch_interval",

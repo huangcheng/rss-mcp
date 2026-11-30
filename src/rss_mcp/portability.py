@@ -58,6 +58,8 @@ _ENTRY_COLUMNS = (
     "e.canonical_url",
     "e.duplicate_of",
     "e.filtered",
+    "e.held",
+    "e.held_reason",
     "es.read_at",
     "es.starred",
     "dd.delivered_at",
@@ -184,10 +186,12 @@ def _insert_entry(conn: Any, record: dict[str, Any], subscription_id: int) -> in
         "enclosures",
         "canonical_url",
         "filtered",
+        "held",
+        "held_reason",
     ]
     placeholders = ", ".join("?" for _ in columns)
     values = [subscription_id] + [
-        int(record.get("filtered") or 0) if name == "filtered" else record.get(name)
+        int(record.get(name) or 0) if name in ("filtered", "held") else record.get(name)
         for name in columns[1:]
     ]
     conn.execute(f"INSERT INTO entries ({', '.join(columns)}) VALUES ({placeholders})", values)

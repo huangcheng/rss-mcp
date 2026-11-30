@@ -46,6 +46,8 @@ _PG_SCHEMA = (
         canonical_url TEXT,
         duplicate_of INTEGER REFERENCES entries(id) ON DELETE SET NULL,
         filtered INTEGER NOT NULL DEFAULT 0,
+        held INTEGER NOT NULL DEFAULT 0,
+        held_reason TEXT,
         UNIQUE (subscription_id, guid)
     )""",
     """CREATE TABLE IF NOT EXISTS entry_state (
@@ -78,6 +80,8 @@ _PG_MIGRATIONS = (
     "ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS include_keywords TEXT",
     "ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS exclude_keywords TEXT",
     "ALTER TABLE entries ADD COLUMN IF NOT EXISTS filtered INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE entries ADD COLUMN IF NOT EXISTS held INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE entries ADD COLUMN IF NOT EXISTS held_reason TEXT",
     "ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS fetch_interval INTEGER",
     "ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS ttl INTEGER",
     "ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS skip_hours TEXT",

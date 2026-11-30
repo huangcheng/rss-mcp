@@ -111,6 +111,14 @@ Primitive audit: every tool, resource and prompt was swept with hostile and malf
 - **Input that stored fine and broke later**: header names/values and `user_agent` with control characters are rejected up front; tags are trimmed and de-duplicated; subscription URLs are normalized (scheme/host case, `#fragment`) so one feed cannot be subscribed twice.
 - **Clearer contracts**: `discover_feed` explains an unusable URL instead of returning no candidates; every tool carries MCP annotations (read-only / destructive / idempotent / open-world); the `daily-digest` prompt tolerates non-numeric arguments and quotes `tag`.
 
+## 0.8.0 — released 2026-11-30
+
+Content guard: some feeds carry news or adult content that makes a downstream model provider reject the whole request (DashScope `data_inspection_failed`), and a rejected digest stays in the conversation, so every later turn fails too.
+
+- **`exclude_tags`** on `list_entries`, `search_entries`, `get_digest` and `mark_entry`, with a server default (`RSS_MCP_DEFAULT_EXCLUDE_TAGS`). Naming a feed or the tag itself opts back in; sweeps never mark withheld feeds read.
+- **`hold_entry` / `release_entry`**: quarantine single entries or a whole digest `batch` (`"last"` for the most recent). Held entries disappear from every view and count, survive refetches, and are released explicitly. `get_digest` reports `withheld` counts only, never titles.
+- Held entries are in `server_status`, `rss_mcp_entries{state="held"}` and the export/import format.
+
 ## Not planned
 
 - Multi-user / OAuth / per-user databases (user decision 2026-11-19: single-user product).
