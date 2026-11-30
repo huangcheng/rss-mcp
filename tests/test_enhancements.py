@@ -452,21 +452,46 @@ async def test_rate_limit_returns_429_after_cap(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_rate_limit_logs_first_rejection_only(tmp_path, caplog):
-    settings = _settings(tmp_path, rate_limit_per_minute=2)
-    async with _http_app_endpoint(settings) as base:
-        async with httpx.AsyncClient() as http:
-            with caplog.at_level("WARNING", logger="rss_mcp"):
-                statuses = [(await http.get(f"{base}/healthz")).status_code for _ in range(4)]
-    assert statuses == [200, 200, 429, 429]
-    rejections = [r for r in caplog.records if "rate limit exceeded" in r.getMessage()]
-    # One line for the burst, not one per rejected request.
-    assert [r.levelname for r in rejections] == ["WARNING"]
-    message = rejections[0].getMessage()
-    assert "path=/healthz" in message
-    assert "limit=2/min" in message
-    # The bucket key is a hash: no raw client address or token reaches the log.
-    assert "127.0.0.1" not in message
+async def test_rate_limit_logs_rejection_at_most_once_a_minute(caplog):
+    from rss_mcp.server import _RateLimitMiddleware
+
+    statuses: list[int] = []
+
+    async def ok_app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(msg):
+        if msg["type"] == "http.response.start":
+            statuses.append(msg["status"])
+
+    scope = {"type": "http", "method": "GET", "path": "/mcp", "headers": [], "client": ("203.0.113.9", 40000)}
+    limiter = _RateLimitMiddleware(ok_app, 1)
+    with caplog.at_level("WARNING", logger="rss_mcp"):
+        for _ in range(3):
+            await limiter(dict(scope), receive, send)
+        first_burst = [r for r in caplog.records if "rate limit exceeded" in r.getMessage()]
+        # A minute later the same client is told again — once.
+        for key in limiter._warned_at:
+            limiter._warned_at[key] -= 61
+        await limiter(dict(scope), receive, send)
+    lines = [r for r in caplog.records if "rate limit exceeded" in r.getMessage()]
+    assert statuses == [200, 429, 429, 429]
+    assert len(first_burst) == 1
+    assert len(lines) == 2
+    assert {r.levelname for r in lines} == {"WARNING"}
+    message = lines[0].getMessage()
+    assert "client=ip:" in message
+    assert "path=/mcp" in message
+    assert "limit=1/min" in message
+    # The bucket key is a hash: no raw client address reaches the log.
+    assert "203.0.113.9" not in message
+    # Evicting a bucket drops its log throttle with it, so the dict cannot outgrow the table.
+    limiter._evict_stale(10**12)
+    assert limiter._hits == {} and limiter._warned_at == {}
 
 
 def test_load_settings_parses_new_env_vars(monkeypatch):

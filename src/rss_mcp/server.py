@@ -592,6 +592,11 @@ class _RateLimitMiddleware:
         self._per_minute = per_minute
         self._valid_tokens = [tok.encode("utf-8") for tok in valid_tokens if tok]
         self._hits: dict[str, deque[float]] = {}
+        # When this bucket last had a 429 logged. A rejection leaves no span
+        # (it never reaches the SDK's message middleware), so the log line is
+        # the only trace — but a hammering client gets one a minute, not one
+        # per request.
+        self._warned_at: dict[str, float] = {}
 
     def _bucket_key(self, scope: Any) -> str:
         if self._valid_tokens:
@@ -607,14 +612,17 @@ class _RateLimitMiddleware:
         client = scope.get("client") or ("unknown", 0)
         return "ip:" + hashlib.sha256(str(client[0]).encode("utf-8")).hexdigest()[:16]
 
+    def _drop(self, key: str) -> None:
+        self._hits.pop(key, None)
+        self._warned_at.pop(key, None)
+
     def _evict_stale(self, now: float) -> None:
         cutoff = now - 60
         stale = [k for k, q in self._hits.items() if not q or q[-1] <= cutoff]
         for k in stale:
-            del self._hits[k]
+            self._drop(k)
         while len(self._hits) >= self._MAX_BUCKETS:
-            oldest_key = next(iter(self._hits))
-            del self._hits[oldest_key]
+            self._drop(next(iter(self._hits)))
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if scope["type"] != "http" or self._per_minute <= 0:
@@ -631,11 +639,9 @@ class _RateLimitMiddleware:
         while hits and hits[0] <= now - 60:
             hits.popleft()
         if len(hits) >= self._per_minute:
-            # Rejected requests never enter the deque, so the count stays at the
-            # cap until the window slides: logging only at exactly the cap means
-            # one line per request that still gets through, never one per hit.
-            # A hammering client is bounded by the limit itself, not its rate.
-            if len(hits) == self._per_minute:
+            last_warned = self._warned_at.get(key)
+            if last_warned is None or now - last_warned >= 60:
+                self._warned_at[key] = now
                 logger.warning(
                     "rate limit exceeded: client=%s path=%s limit=%d/min",
                     key,

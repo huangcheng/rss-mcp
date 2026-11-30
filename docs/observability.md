@@ -9,7 +9,7 @@
 - 字段：`ts`（ISO 8601 UTC）、`level`、`logger`、`msg`；HTTP 请求附带 `http_method`/`http_path`/
   `mcp_method`/`mcp_name`；装了 OTel 时再附 `trace_id`/`span_id`。
 - 限流拒绝（429）记一条 `WARNING`：`client=` 是 token/IP 的哈希（不落原文），另附 `path` 与限额。
-  持续超限的客户端每放行一个请求才再记一条，所以日志量上限等于限额本身，刷屏刷不爆日志。
+  同一客户端每分钟最多记一条，日志量与它的请求速率无关；这条路径没有 span（见下方盲点），日志是唯一痕迹。
 - 常见查法：
 
 ```bash
