@@ -102,6 +102,15 @@ now on rather than written after the fact:
 - `docs/` covers tools, deployment and observability; `docs/README.md` is the index.
 - Remaining: MCP protocol revision tracking (currently follows the SDK).
 
+## 0.7.2 — released 2026-11-30
+
+Primitive audit: every tool, resource and prompt was swept with hostile and malformed input on SQLite and PostgreSQL (`tests/test_tool_contracts.py`).
+
+- **Response size**: list-style payloads (`list_entries`, `search_entries`, `get_digest`, `rss://entries/unread`) cap `summary` at ~1500 characters. Feeds that put whole articles in the summary made ten search hits ~180 KB, past the MCP client's 1 MiB event limit at 50 results. `read_entry` still returns everything.
+- **No more nameless errors**: ids beyond 64 bits answer "not found" (SQLite raised `OverflowError`); `replay_days` above 36500 is a clear error (was `OverflowError`); NUL bytes in search queries, titles, tags or feed items no longer fail PostgreSQL writes or searches.
+- **Input that stored fine and broke later**: header names/values and `user_agent` with control characters are rejected up front; tags are trimmed and de-duplicated; subscription URLs are normalized (scheme/host case, `#fragment`) so one feed cannot be subscribed twice.
+- **Clearer contracts**: `discover_feed` explains an unusable URL instead of returning no candidates; every tool carries MCP annotations (read-only / destructive / idempotent / open-world); the `daily-digest` prompt tolerates non-numeric arguments and quotes `tag`.
+
 ## Not planned
 
 - Multi-user / OAuth / per-user databases (user decision 2026-11-19: single-user product).

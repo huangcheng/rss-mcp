@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -87,6 +89,64 @@ def _clean_keywords(keywords: list[str] | None) -> list[str]:
     if not keywords:
         return []
     return [keyword.strip() for keyword in keywords if keyword.strip()]
+
+
+def _strip_nul(value: str | None) -> str | None:
+    # PostgreSQL text cannot hold NUL; one such byte from a feed or a caller
+    # would otherwise fail the whole write (and, for a feed, every refresh).
+    return value.replace("\x00", "") if value else value
+
+
+def _clean_tags(tags: list[str] | None) -> list[str]:
+    """Trim, drop blanks, and de-duplicate while keeping the caller's order."""
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for tag in tags or []:
+        text = (_strip_nul(tag) or "").strip()
+        if text and text not in seen:
+            seen.add(text)
+            cleaned.append(text)
+    return cleaned
+
+
+_HEADER_NAME = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+_HEADER_VALUE_FORBIDDEN = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
+
+
+def _clean_headers(headers: dict[str, str] | None) -> dict[str, str] | None:
+    """Reject names/values that cannot be sent (and could split a request)."""
+    if not headers:
+        return None
+    cleaned: dict[str, str] = {}
+    for name, value in headers.items():
+        key = name.strip()
+        if not _HEADER_NAME.match(key):
+            raise ValueError(f"invalid header name: {name!r}")
+        if _HEADER_VALUE_FORBIDDEN.search(value):
+            raise ValueError(f"invalid header value for {key}: control characters are not allowed")
+        cleaned[key] = value
+    return cleaned
+
+
+def _clean_user_agent(value: str | None) -> str | None:
+    if value is None:
+        return None
+    text = value.strip()
+    if _HEADER_VALUE_FORBIDDEN.search(text):
+        raise ValueError("invalid user_agent: control characters are not allowed")
+    return text or None
+
+
+def _clean_entry(item: EntryInput) -> EntryInput:
+    return replace(
+        item,
+        guid=_strip_nul(item.guid),
+        url=_strip_nul(item.url),
+        title=_strip_nul(item.title),
+        author=_strip_nul(item.author),
+        summary=_strip_nul(item.summary),
+        content=_strip_nul(item.content),
+    )
 
 
 def _clean_interval(value: int | None) -> int | None:
@@ -466,6 +526,9 @@ class Store:
         fetch_interval: int | None = None,
     ) -> Subscription:
         normalized = validate_http_url(url, allow_private=True)
+        title = _strip_nul(title)
+        header_map = _clean_headers(headers)
+        agent = _clean_user_agent(user_agent)
         self._conn.execute(
             f"""INSERT {self._dialect.insert_ignore} INTO subscriptions
                    (url, title, tags, created_at, user_agent, headers,
@@ -474,10 +537,10 @@ class Store:
             (
                 normalized,
                 title,
-                json.dumps(tags or []),
+                json.dumps(_clean_tags(tags)),
                 _utc_now(),
-                user_agent,
-                json.dumps(headers) if headers else None,
+                agent,
+                json.dumps(header_map) if header_map else None,
                 int(muted),
                 json.dumps(_clean_keywords(include_keywords)),
                 json.dumps(_clean_keywords(exclude_keywords)),
@@ -566,16 +629,17 @@ class Store:
                 )
         if title is not None:
             assignments.append("title = ?")
-            params.append(title.strip() or None)
+            params.append((_strip_nul(title) or "").strip() or None)
         if tags is not None:
             assignments.append("tags = ?")
-            params.append(json.dumps(tags))
+            params.append(json.dumps(_clean_tags(tags)))
         if user_agent is not None:
             assignments.append("user_agent = ?")
-            params.append(user_agent.strip() or None)
+            params.append(_clean_user_agent(user_agent))
         if headers is not None:
+            header_map = _clean_headers(headers)
             assignments.append("headers = ?")
-            params.append(json.dumps(headers) if headers else None)
+            params.append(json.dumps(header_map) if header_map else None)
         if disabled is not None:
             assignments.append("disabled = ?")
             params.append(int(disabled))
@@ -791,7 +855,7 @@ class Store:
                 canonical_key(item.url, item.title),
                 int(_entry_filtered(include, exclude, item.title, item.summary)),
             )
-            for item in items
+            for item in (_clean_entry(raw) for raw in items)
         ]
         prior_flags = self._current_filtered_flags(subscription_id, [guid for _, guid, _, _ in prepared])
         for item, guid, key, filtered in prepared:
@@ -1111,12 +1175,12 @@ class Store:
     def update_entry_content(self, entry_id: int, content: str) -> None:
         self._conn.execute(
             "UPDATE entries SET content = ? WHERE id = ?",
-            (content, entry_id),
+            (_strip_nul(content), entry_id),
         )
         self._conn.commit()
 
     def set_title_if_empty(self, subscription_id: int, title: str) -> None:
-        cleaned = title.strip()
+        cleaned = (_strip_nul(title) or "").strip()
         if not cleaned:
             return
         self._conn.execute(

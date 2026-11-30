@@ -54,6 +54,9 @@
 | `star_entry` * | `entry_ids*`, `starred` |
 
 - `list_entries` / `search_entries` 默认不含正文（`content=None`），正文只在 `read_entry` 返回。
+- 列表类响应（`list_entries` / `search_entries` / `get_digest` / `rss://entries/unread`）里的 `summary` 最多保留约 1500 字符，超出以 `…` 结尾；完整的 `summary` 和 `content` 用 `read_entry` 取。
+- 每个工具都带 MCP annotations：只读工具（`list_*` / `search_entries` / `server_status` / `export_opml` / `discover_feed`）标 `readOnlyHint`，`remove_subscription` 标 `destructiveHint`；`read_entry` 与 `get_digest` 会写状态（已读 / 投递游标），所以不标只读。
+- 无效输入会得到带原因的错误：超出 64 位的 id 视为"不存在"，`replay_days` 上限 36500，header 名/值或 `user_agent` 含控制字符、`discover_feed` 的 URL 不合法都会被拒绝。订阅 URL 会规范化（scheme 与 host 小写、去掉 `#fragment`），所以大小写不同的同一地址不会重复订阅；标签会去空白、去重。
 - `include_duplicates=false`（默认）隐藏跨源重复的副本；副本通过 `duplicate_of` 指向保留的那条。
 - `get_digest` 是主入口：按源取 `per_feed` 条、组装时去重、默认跳过**之前已经投递过**的条目。
   - `include_delivered=true` 关掉投递过滤（重看全部）

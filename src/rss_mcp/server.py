@@ -28,6 +28,7 @@ from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ResourceError, ToolError
 from mcp.server.subscriptions import InMemorySubscriptionBus
 from mcp.shared.subscriptions import ResourceUpdated
+from mcp.types import ToolAnnotations
 from pydantic import Field
 from starlette.applications import Starlette
 from starlette.requests import Request
@@ -46,6 +47,7 @@ from rss_mcp.readability_fetch import fetch_article_text
 from rss_mcp.status import status_payload
 from rss_mcp.store import Store
 from rss_mcp.telemetry import setup_telemetry, shutdown_telemetry
+from rss_mcp.url_guard import validate_http_url
 
 logger = logging.getLogger("rss_mcp")
 _tracer = otel_trace.get_tracer("rss_mcp")
@@ -54,6 +56,25 @@ _BACKOFF_BASE_SECONDS = 60
 _BACKOFF_CAP_SECONDS = 3600
 # PG fetch_interval is a 32-bit INTEGER; larger values also overflow datetime.
 _MAX_FETCH_INTERVAL = 2_147_483_647
+
+
+# Row ids are 64-bit; a larger number can never match, and handing it to the
+# database raises instead of answering "not found".
+_MAX_ROW_ID = 2**63 - 1
+# replay_days feeds timedelta arithmetic; a century is already "replay all".
+_MAX_REPLAY_DAYS = 36_500
+# List-style payloads carry a preview of the summary, not all of it: feeds that
+# ship whole articles there made ten search hits cost ~180 KB of agent context.
+# read_entry returns the complete summary and content.
+_SUMMARY_PREVIEW_CHARS = 1500
+
+
+def _row_id(value: int) -> int:
+    return value if 0 <= value <= _MAX_ROW_ID else -1
+
+
+def _row_ids(values: list[int]) -> list[int]:
+    return [value for value in values if 0 <= value <= _MAX_ROW_ID]
 
 
 def _validate_fetch_interval(fetch_interval: int | None) -> None:
@@ -453,6 +474,9 @@ def _entry_payload(entry: Entry, *, full: bool) -> dict[str, Any]:
     payload = asdict(entry)
     if not full:
         payload["content"] = None
+        summary = payload.get("summary")
+        if summary and len(summary) > _SUMMARY_PREVIEW_CHARS:
+            payload["summary"] = summary[:_SUMMARY_PREVIEW_CHARS].rstrip() + "…"
     payload["snippet"] = _clean_snippet(entry.snippet)
     return payload
 
@@ -664,6 +688,8 @@ async def _assemble_digest(
     """
     if replay_days is not None and replay_days < 0:
         raise ToolError("replay_days must be zero or greater")
+    if replay_days is not None and replay_days > _MAX_REPLAY_DAYS:
+        raise ToolError(f"replay_days must be at most {_MAX_REPLAY_DAYS}")
     limit = _limit(app.settings, max_entries)
     cap = max(1, min(per_feed, limit))
     active = [sub for sub in app.store.list_subscriptions(tag=tag) if not sub.muted]
@@ -823,15 +849,25 @@ def create_server(settings: Settings | None = None) -> MCPServer:
         description="Brief the user on unread feed entries using the get_digest tool.",
     )
     async def daily_digest(
-        max_entries: Annotated[int, Field(description="Entry cap passed to get_digest.")] = 20,
+        max_entries: Annotated[str, Field(description="Entry cap passed to get_digest (default 20).")] = "20",
         tag: Annotated[str | None, Field(description="Restrict the digest to one tag.")] = None,
     ) -> str:
-        scope = f'tag "{tag}"' if tag else "all subscriptions"
+        # Prompt arguments always arrive as strings; a non-numeric one must
+        # degrade to the default rather than fail the whole prompt.
+        try:
+            cap = max(1, min(int(str(max_entries).strip()), resolved.max_limit))
+        except ValueError:
+            cap = 20
+        # json.dumps quotes the tag so a stray quote or newline cannot break
+        # out of the instruction line.
+        tag = (tag or "").strip() or None
+        quoted_tag = json.dumps(tag, ensure_ascii=False) if tag else None
+        scope = f"tag {quoted_tag}" if tag else "all subscriptions"
         return (
             "Brief the user on their unread RSS/Atom entries.\n"
             "1. Call the get_digest tool with "
-            + (f'tag="{tag}" and ' if tag else "")
-            + f"max_entries={max_entries}.\n"
+            + (f"tag={quoted_tag} and " if tag else "")
+            + f"max_entries={cap}.\n"
             f"2. Cover {scope}: for each subscription in the digest give its title and unread"
             " count, then one line per notable entry (title and URL). Base every line on the"
             " returned summaries — do not invent details; entry bodies are omitted from the"
@@ -841,7 +877,7 @@ def create_server(settings: Settings | None = None) -> MCPServer:
             "4. If the digest has no unread entries, say so in one sentence and stop."
         )
 
-    @server.tool()
+    @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False))
     async def add_subscription(
         url: str,
         title: str | None = None,
@@ -874,7 +910,7 @@ def create_server(settings: Settings | None = None) -> MCPServer:
         await _notify(app, _SUBSCRIPTIONS_URI)
         return asdict(sub)
 
-    @server.tool()
+    @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False))
     async def update_subscription(
         subscription_id: int,
         title: str | None = None,
@@ -892,7 +928,7 @@ def create_server(settings: Settings | None = None) -> MCPServer:
         """Edit a subscription. Omitted fields are unchanged; empty string/dict/list clears a field. url moves the subscription to a new feed address (cached entries and read state are kept; ETag/Last-Modified, RSS hints and failure state reset; it must not already be subscribed). disabled=False re-enables and resets the failure count. Changing keyword rules re-applies them to already cached entries. fetch_interval sets a per-feed minimum seconds between refreshes (max 2147483647); 0 clears it, leaving the feed's RSS ttl or the global cadence in effect."""
         app = _app(ctx)
         _validate_fetch_interval(fetch_interval)
-        if app.store.get_subscription(subscription_id) is None:
+        if app.store.get_subscription(_row_id(subscription_id)) is None:
             raise ToolError(f"subscription not found: {subscription_id}")
         try:
             app.store.update_subscription(
@@ -917,16 +953,16 @@ def create_server(settings: Settings | None = None) -> MCPServer:
             await _notify(app, _SUBSCRIPTIONS_URI)
         return asdict(app.store.get_subscription(subscription_id))
 
-    @server.tool()
+    @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=False))
     async def remove_subscription(subscription_id: int, *, ctx: Context) -> dict[str, Any]:
         """Delete a subscription and its cached entries."""
         app = _app(ctx)
-        removed = app.store.remove_subscription(subscription_id)
+        removed = app.store.remove_subscription(_row_id(subscription_id))
         if removed:
             await _notify(app, _SUBSCRIPTIONS_URI, _UNREAD_URI)
         return {"ok": removed}
 
-    @server.tool()
+    @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
     async def list_subscriptions(
         tag: str | None = None,
         failing_only: bool = False,
@@ -943,19 +979,19 @@ def create_server(settings: Settings | None = None) -> MCPServer:
             payloads.append(payload)
         return {"subscriptions": payloads}
 
-    @server.tool()
+    @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
     async def server_status(*, ctx: Context) -> dict[str, Any]:
         """Self-inspection: database counts, feed-health buckets (including feeds that fetch fine but store nothing), scheduling/retention configuration, last prune run, a reading section (pending/delivered_24h/per-tag pending), failing feeds, and warnings. Use it to answer "is this server healthy?" without shell access — an empty warnings list means nothing looks wrong."""
         app = _app(ctx)
         return status_payload(app.settings, app.store)
 
-    @server.tool()
+    @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True))
     async def fetch_feed(subscription_id: int | None = None, *, ctx: Context) -> dict[str, Any]:
         """Fetch one subscription, or every subscription concurrently when the id is omitted. Disabled feeds, feeds in failure backoff, feeds inside their fetch_interval or RSS ttl, and feeds in their RSS skipHours/skipDays window are skipped in bulk mode; fetching one by id re-enables it and bypasses the gates."""
         app = _app(ctx)
         if subscription_id is None:
             return await _refresh_all(app)
-        sub = app.store.get_subscription(subscription_id)
+        sub = app.store.get_subscription(_row_id(subscription_id))
         if sub is None:
             raise ToolError(f"subscription not found: {subscription_id}")
         if sub.disabled:
@@ -968,7 +1004,7 @@ def create_server(settings: Settings | None = None) -> MCPServer:
             await _notify(app, _SUBSCRIPTIONS_URI)
         return summary
 
-    @server.tool()
+    @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
     async def list_entries(
         subscription_id: int | None = None,
         unread_only: bool = False,
@@ -984,7 +1020,7 @@ def create_server(settings: Settings | None = None) -> MCPServer:
         if since is not None:
             since = _normalize_iso_timestamp(since, param="since")
         rows = app.store.list_entries(
-            subscription_id=subscription_id,
+            subscription_id=None if subscription_id is None else _row_id(subscription_id),
             unread_only=unread_only,
             limit=_limit(app.settings, limit),
             since=since,
@@ -994,7 +1030,7 @@ def create_server(settings: Settings | None = None) -> MCPServer:
         )
         return {"entries": [_entry_payload(row, full=False) for row in rows]}
 
-    @server.tool()
+    @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=True))
     async def read_entry(
         entry_id: int,
         fetch_full: bool = False,
@@ -1003,7 +1039,7 @@ def create_server(settings: Settings | None = None) -> MCPServer:
     ) -> dict[str, Any]:
         """Return one entry. fetch_full replaces content only when article text is returned. mark_read sets read state."""
         app = _app(ctx)
-        entry = app.store.get_entry(entry_id)
+        entry = app.store.get_entry(_row_id(entry_id))
         if entry is None:
             raise ToolError(f"entry not found: {entry_id}")
         if fetch_full and entry.url:
@@ -1021,7 +1057,7 @@ def create_server(settings: Settings | None = None) -> MCPServer:
                 await _notify(app, _UNREAD_URI, _SUBSCRIPTIONS_URI)
         return _entry_payload(entry, full=True)
 
-    @server.tool()
+    @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
     async def search_entries(
         query: str,
         subscription_id: int | None = None,
@@ -1037,8 +1073,8 @@ def create_server(settings: Settings | None = None) -> MCPServer:
         if since is not None:
             since = _normalize_iso_timestamp(since, param="since")
         rows = app.store.search_entries(
-            query,
-            subscription_id=subscription_id,
+            query.replace("\x00", ""),
+            subscription_id=None if subscription_id is None else _row_id(subscription_id),
             unread_only=unread_only,
             limit=_limit(app.settings, limit),
             include_duplicates=include_duplicates,
@@ -1047,7 +1083,7 @@ def create_server(settings: Settings | None = None) -> MCPServer:
         )
         return {"entries": [_entry_payload(row, full=False) for row in rows]}
 
-    @server.tool()
+    @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False))
     async def get_digest(
         since: str | None = None,
         tag: str | None = None,
@@ -1076,7 +1112,7 @@ def create_server(settings: Settings | None = None) -> MCPServer:
             await _notify(app, _UNREAD_URI, _SUBSCRIPTIONS_URI)
         return payload
 
-    @server.tool()
+    @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False))
     async def mark_entry(
         entry_ids: list[int] | None = None,
         subscription_id: int | None = None,
@@ -1097,20 +1133,20 @@ def create_server(settings: Settings | None = None) -> MCPServer:
         if sweep:
             updated = app.store.mark_entries_bulk(tag=tag, before=before, read=read)
         elif subscription_id is not None:
-            if app.store.get_subscription(subscription_id) is None:
+            if app.store.get_subscription(_row_id(subscription_id)) is None:
                 raise ToolError(f"subscription not found: {subscription_id}")
             updated = app.store.mark_subscription_entries(subscription_id, read)
             if has_ids:
-                updated += app.store.mark_entries(entry_ids, read)
+                updated += app.store.mark_entries(_row_ids(entry_ids), read)
         elif has_ids:
-            updated = app.store.mark_entries(entry_ids, read)
+            updated = app.store.mark_entries(_row_ids(entry_ids), read)
         else:
             raise ToolError("provide entry_ids, subscription_id, tag, before, or all")
         if updated:
             await _notify(app, _UNREAD_URI, _SUBSCRIPTIONS_URI)
         return {"updated": updated}
 
-    @server.tool()
+    @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False))
     async def star_entry(
         entry_ids: list[int],
         starred: bool = True,
@@ -1118,12 +1154,12 @@ def create_server(settings: Settings | None = None) -> MCPServer:
     ) -> dict[str, Any]:
         """Star (pin) or unstar entries. Starred entries are spared by catch-up sweeps and retention pruning. Unknown ids are skipped."""
         app = _app(ctx)
-        updated = app.store.set_starred(entry_ids, starred)
+        updated = app.store.set_starred(_row_ids(entry_ids), starred)
         if updated:
             await _notify(app, _UNREAD_URI)
         return {"updated": updated}
 
-    @server.tool()
+    @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False))
     async def import_opml(opml: str, *, ctx: Context) -> dict[str, Any]:
         """Add each OPML feed, preserving folder names as tags. Existing URLs are skipped."""
         try:
@@ -1149,15 +1185,19 @@ def create_server(settings: Settings | None = None) -> MCPServer:
             await _notify(app, _SUBSCRIPTIONS_URI)
         return {"added": added, "skipped": skipped}
 
-    @server.tool()
+    @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
     async def export_opml(*, ctx: Context) -> dict[str, Any]:
         """Export subscriptions as an OPML document, grouped by first tag."""
         return {"opml": build_opml(_app(ctx).store.list_subscriptions())}
 
-    @server.tool()
+    @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))
     async def discover_feed(url: str, *, ctx: Context) -> dict[str, Any]:
         """Find RSS/Atom feed URLs for a site: advertised link tags first, then common feed paths. Pass a candidate url to add_subscription."""
         app = _app(ctx)
+        try:
+            url = validate_http_url(url, allow_private=True)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
         candidates = await discover_feeds(url, user_agent=app.settings.user_agent)
         return {"candidates": candidates}
 
