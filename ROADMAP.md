@@ -131,6 +131,14 @@ Observability follow-ups from the OpenTelemetry review. Traces already covered e
 
 Dependency bumps only — the repo's first three Dependabot PRs: `pydantic` 2.14.3 → 2.14.4 (#3), GitHub Actions `actions/checkout` 4 → 7 (#2) and `astral-sh/setup-uv` 5 → 7 (#1). The two workflow bumps conflicted on adjacent `uses:` lines and were merged with both kept; CI ran green on the combined result before the release was cut. No code changes.
 
+## 0.8.3 — released 2026-12-01
+
+Hard block for sources an operator will not expose to agents.
+
+- **`RSS_MCP_BLOCKED_TAGS`**: feeds carrying a blocked tag are never fetched (bulk or by id), are absent from `list_subscriptions` and `rss://subscriptions`, cannot be edited or removed, and their entries cannot be read, marked or starred. No tool argument lifts the block; blocked and absent get the same answer (a "not found" error for one feed, an empty list for `list_entries` / `search_entries`). Stored entries are kept but hidden.
+- The soft `exclude_tags` default (0.8.0) is unchanged; blocking is strictly stronger.
+
+
 ## Not planned
 
 - Multi-user / OAuth / per-user databases (user decision 2026-11-19: single-user product).

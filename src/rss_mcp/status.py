@@ -197,7 +197,11 @@ def status_payload(
 ) -> dict[str, Any]:
     now = now or datetime.now(timezone.utc)
     counts = store.stats()
-    subscriptions = store.list_subscriptions()
+    subscriptions = [
+        sub
+        for sub in store.list_subscriptions()
+        if not set(settings.blocked_tags).intersection(sub.tags)
+    ]
     health = feed_health(subscriptions)
     health["total"] = len(subscriptions)
     # "Empty" means the last parsed fetch accepted zero items. Counting cached

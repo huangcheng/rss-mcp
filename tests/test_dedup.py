@@ -139,7 +139,12 @@ def test_backfill_canonical_keys_for_legacy_rows(tmp_path):
     row = conn.execute("SELECT canonical_url FROM entries WHERE guid = 'g1'").fetchone()
     assert row["canonical_url"] == "https://x.example/s"
     b = store.add_subscription("https://b.example/f")
-    store.upsert_entries(b.id, [EntryInput(guid="g2", url="https://x.example/s", title="S")])
+    # Pin the anchor: without a published_at the window is "now", and a fixed
+    # 2026-11-01 row ages out of the 30-day window as the calendar moves on.
+    store.upsert_entries(
+        b.id,
+        [EntryInput(guid="g2", url="https://x.example/s", title="S", published_at="2026-11-01T00:00:00Z")],
+    )
     assert len(store.list_entries(limit=10)) == 1
 
 

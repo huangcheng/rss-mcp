@@ -79,14 +79,50 @@ def _effective_excludes(
     """Which feed tags an aggregate view withholds.
 
     None means "the server default"; a list (even empty) replaces it. A caller
-    that names a feed or asks for a tag outright has opted in, so neither
-    subscription_id nor the requested tag is ever withheld.
+    that names a feed or asks for a tag outright has opted in to the soft
+    exclusion, so neither subscription_id nor the requested tag lifts it.
+    Blocked tags (RSS_MCP_BLOCKED_TAGS) are always withheld.
     """
+    blocked = list(settings.blocked_tags)
     if subscription_id is not None:
-        return []
+        return blocked
     chosen = list(settings.default_exclude_tags) if exclude_tags is None else exclude_tags
     cleaned = [t.strip() for t in chosen if t and t.strip()]
-    return [t for t in dict.fromkeys(cleaned) if t != tag]
+    kept = [t for t in dict.fromkeys(cleaned) if t != tag]
+    return list(dict.fromkeys([*blocked, *kept]))
+
+
+def _is_blocked(settings: Settings, tags: list[str] | None) -> bool:
+    """A feed with a blocked tag is never fetched, listed or readable by a caller."""
+    return bool(tags) and not set(settings.blocked_tags).isdisjoint(tags or [])
+
+
+def _feed_blocked(app: Any, subscription_id: int) -> bool:
+    sub = app.store.get_subscription(subscription_id)
+    return sub is not None and _is_blocked(app.settings, sub.tags)
+
+
+def _hidden_feed(app: Any, subscription_id: int) -> bool:
+    """Absent or blocked: a caller naming it gets the same empty answer either way."""
+    sub = app.store.get_subscription(_row_id(subscription_id))
+    return sub is None or _is_blocked(app.settings, sub.tags)
+
+
+def _visible_subscription(app: Any, subscription_id: int) -> Subscription:
+    # Blocked and absent look the same to a caller: no hint that the feed exists.
+    sub = app.store.get_subscription(_row_id(subscription_id))
+    if sub is None or _is_blocked(app.settings, sub.tags):
+        raise ToolError(f"subscription not found: {subscription_id}")
+    return sub
+
+
+def _visible_entry_ids(app: Any, entry_ids: list[int]) -> list[int]:
+    visible: list[int] = []
+    for entry_id in _row_ids(entry_ids):
+        entry = app.store.get_entry(entry_id)
+        if entry is None or not _feed_blocked(app, entry.subscription_id):
+            visible.append(entry_id)
+    return visible
 
 
 def _row_id(value: int) -> int:
@@ -356,7 +392,9 @@ async def _refresh_all_inner(app: _App) -> dict[str, Any]:
 
     async with anyio.create_task_group() as tg:
         for sub in subs:
-            if sub.disabled:
+            if _is_blocked(app.settings, sub.tags):
+                results[sub.id] = _skipped(sub, "blocked")
+            elif sub.disabled:
                 results[sub.id] = _skipped(sub, "disabled")
             elif _in_backoff(sub, now):
                 results[sub.id] = _skipped(sub, "backoff")
@@ -792,7 +830,11 @@ async def _assemble_digest(
     limit = _limit(app.settings, max_entries)
     cap = max(1, min(per_feed, limit))
     excluded = set(_effective_excludes(app.settings, exclude_tags, tag=tag))
-    candidates = [sub for sub in app.store.list_subscriptions(tag=tag) if not sub.muted]
+    candidates = [
+        sub
+        for sub in app.store.list_subscriptions(tag=tag)
+        if not sub.muted and not _is_blocked(app.settings, sub.tags)
+    ]
     active = [sub for sub in candidates if not (excluded & set(sub.tags))]
     withheld_feeds = len(candidates) - len(active)
     # Cutoff for hiding already-delivered entries: None disables the filter,
@@ -940,7 +982,8 @@ def create_server(settings: Settings | None = None) -> MCPServer:
     async def subscriptions_resource() -> str:
         app = _resource_app()
         return json.dumps(
-            {"subscriptions": [asdict(sub) for sub in app.store.list_subscriptions()]},
+            {"subscriptions": [asdict(sub) for sub in app.store.list_subscriptions()
+                               if not _is_blocked(app.settings, sub.tags)]},
             ensure_ascii=False,
         )
 
@@ -1047,8 +1090,7 @@ def create_server(settings: Settings | None = None) -> MCPServer:
         """Edit a subscription. Omitted fields are unchanged; empty string/dict/list clears a field. url moves the subscription to a new feed address (cached entries and read state are kept; ETag/Last-Modified, RSS hints and failure state reset; it must not already be subscribed). disabled=False re-enables and resets the failure count. Changing keyword rules re-applies them to already cached entries. fetch_interval sets a per-feed minimum seconds between refreshes (max 2147483647); 0 clears it, leaving the feed's RSS ttl or the global cadence in effect."""
         app = _app(ctx)
         _validate_fetch_interval(fetch_interval)
-        if app.store.get_subscription(_row_id(subscription_id)) is None:
-            raise ToolError(f"subscription not found: {subscription_id}")
+        _visible_subscription(app, subscription_id)
         try:
             app.store.update_subscription(
                 subscription_id,
@@ -1076,6 +1118,9 @@ def create_server(settings: Settings | None = None) -> MCPServer:
     async def remove_subscription(subscription_id: int, *, ctx: Context) -> dict[str, Any]:
         """Delete a subscription and its cached entries."""
         app = _app(ctx)
+        sub = app.store.get_subscription(_row_id(subscription_id))
+        if sub is None or _is_blocked(app.settings, sub.tags):
+            return {"ok": False}
         removed = app.store.remove_subscription(_row_id(subscription_id))
         if removed:
             await _notify(app, _SUBSCRIPTIONS_URI, _UNREAD_URI)
@@ -1088,7 +1133,12 @@ def create_server(settings: Settings | None = None) -> MCPServer:
         *, ctx: Context,
     ) -> dict[str, Any]:
         """List subscriptions with unread counts, optionally filtered by an exact tag. failing_only returns feeds with errors or auto-disabled, each with a remediation hint."""
-        rows = _app(ctx).store.list_subscriptions(tag=tag, failing_only=failing_only)
+        app = _app(ctx)
+        rows = [
+            row
+            for row in app.store.list_subscriptions(tag=tag, failing_only=failing_only)
+            if not _is_blocked(app.settings, row.tags)
+        ]
         payloads = []
         for row in rows:
             payload = asdict(row)
@@ -1110,9 +1160,7 @@ def create_server(settings: Settings | None = None) -> MCPServer:
         app = _app(ctx)
         if subscription_id is None:
             return await _refresh_all(app)
-        sub = app.store.get_subscription(_row_id(subscription_id))
-        if sub is None:
-            raise ToolError(f"subscription not found: {subscription_id}")
+        sub = _visible_subscription(app, subscription_id)
         if sub.disabled:
             app.store.update_subscription(subscription_id, disabled=False)
             sub = app.store.get_subscription(subscription_id)
@@ -1138,6 +1186,8 @@ def create_server(settings: Settings | None = None) -> MCPServer:
     ) -> dict[str, Any]:
         """List cached entries (bodies omitted). Cross-feed duplicates are hidden unless include_duplicates is set. Filter by tag or starred state. since accepts an ISO 8601 timestamp. Limit falls back to the server default and is clamped. Aggregate views (no subscription_id) withhold feeds carrying any exclude_tags tag; omit it for the server default, pass [] to withhold nothing. Held entries (see hold_entry) are hidden; held_only=true lists only those."""
         app = _app(ctx)
+        if subscription_id is not None and _hidden_feed(app, subscription_id):
+            return {"entries": []}
         if since is not None:
             since = _normalize_iso_timestamp(since, param="since")
         rows = app.store.list_entries(
@@ -1165,7 +1215,7 @@ def create_server(settings: Settings | None = None) -> MCPServer:
         """Return one entry. fetch_full replaces content only when article text is returned. mark_read sets read state."""
         app = _app(ctx)
         entry = app.store.get_entry(_row_id(entry_id))
-        if entry is None:
+        if entry is None or _feed_blocked(app, entry.subscription_id):
             raise ToolError(f"entry not found: {entry_id}")
         if fetch_full and entry.url:
             text = await fetch_article_text(entry.url, user_agent=app.settings.user_agent)
@@ -1197,6 +1247,8 @@ def create_server(settings: Settings | None = None) -> MCPServer:
     ) -> dict[str, Any]:
         """Full-text search over cached title, summary, and content, ranked by bm25 with a plain-text match snippet. Filter by tag or since (ISO 8601). Cross-feed duplicates are hidden unless include_duplicates is set. Omits entry bodies; use read_entry for full content. exclude_tags and held_only behave as in list_entries."""
         app = _app(ctx)
+        if subscription_id is not None and _hidden_feed(app, subscription_id):
+            return {"entries": []}
         if since is not None:
             since = _normalize_iso_timestamp(since, param="since")
         rows = app.store.search_entries(
@@ -1272,13 +1324,12 @@ def create_server(settings: Settings | None = None) -> MCPServer:
                 exclude_tags=_effective_excludes(app.settings, exclude_tags, tag=tag),
             )
         elif subscription_id is not None:
-            if app.store.get_subscription(_row_id(subscription_id)) is None:
-                raise ToolError(f"subscription not found: {subscription_id}")
+            _visible_subscription(app, subscription_id)
             updated = app.store.mark_subscription_entries(subscription_id, read)
             if has_ids:
-                updated += app.store.mark_entries(_row_ids(entry_ids), read)
+                updated += app.store.mark_entries(_visible_entry_ids(app, entry_ids), read)
         elif has_ids:
-            updated = app.store.mark_entries(_row_ids(entry_ids), read)
+            updated = app.store.mark_entries(_visible_entry_ids(app, entry_ids), read)
         else:
             raise ToolError("provide entry_ids, subscription_id, tag, before, or all")
         if updated:
@@ -1321,7 +1372,7 @@ def create_server(settings: Settings | None = None) -> MCPServer:
     ) -> dict[str, Any]:
         """Star (pin) or unstar entries. Starred entries are spared by catch-up sweeps and retention pruning. Unknown ids are skipped."""
         app = _app(ctx)
-        updated = app.store.set_starred(_row_ids(entry_ids), starred)
+        updated = app.store.set_starred(_visible_entry_ids(app, entry_ids), starred)
         if updated:
             await _notify(app, _UNREAD_URI)
         return {"updated": updated}
