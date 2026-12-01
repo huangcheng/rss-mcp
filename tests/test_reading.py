@@ -372,8 +372,8 @@ def test_cli_digest_prints_and_advances_the_cursor(tmp_path, monkeypatch, capsys
     server_module.main(["digest", "--limit", "4", "--per-feed", "2"])
     second = capsys.readouterr().out
 
-    assert "未读摘要" in first and "本次 4 条" in first
-    assert "没有新的未读条目" in second
+    assert "Unread Digest" in first and "Delivered 4" in first
+    assert "No new unread entries." in second
 
 
 def test_cli_digest_json_and_mark_read(tmp_path, monkeypatch, capsys):

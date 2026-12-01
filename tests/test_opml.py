@@ -64,15 +64,15 @@ def test_opml_round_trip_preserves_url_and_title():
 
 def test_build_opml_groups_by_first_tag():
     tech = _sub("https://example.com/tech.xml", "Tech", 1)
-    tech.tags = ["技术", "blog"]
+    tech.tags = ["Tech", "blog"]
     news = _sub("https://example.com/news.xml", "News", 2)
-    news.tags = ["资讯"]
+    news.tags = ["News"]
     plain = _sub("https://example.com/plain.xml", None, 3)
     plain.tags = []
     root = ET.fromstring(build_opml([tech, news, plain]))
     body = root.find("body")
     folders = [el for el in body if not el.get("xmlUrl")]
-    assert [el.get("text") for el in folders] == ["技术", "资讯"]
+    assert [el.get("text") for el in folders] == ["Tech", "News"]
     assert folders[0].find("outline").get("xmlUrl") == "https://example.com/tech.xml"
     assert body[-1].get("xmlUrl") == "https://example.com/plain.xml"
 

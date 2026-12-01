@@ -1,74 +1,64 @@
-# Stability policy（1.0 冻结草案）
+# Stability Policy (1.0 Freeze Draft)
 
-状态：**candidate-freeze**（从 2026-11-20 起 soak，目标版本 1.0.0）
+Status: **candidate-freeze** (soaking since 2026-11-20, targeting 1.0.0)
 
-这份文档定义 1.0 之后"什么算破坏性变更"，以及变更必须走什么流程。机器可读的契约在
-[`freeze-manifest.json`](./freeze-manifest.json)，由 `tests/test_freeze_manifest.py` 在 CI 中强制校验：
-任何签名、资源、提示词、CLI、环境变量或指标的变化，如果没有同步更新清单，测试直接失败。
+This document defines what counts as a breaking change after 1.0 and the process required to make one. The machine-readable contract lives in [`freeze-manifest.json`](./freeze-manifest.json) and is enforced in CI by `tests/test_freeze_manifest.py`: any change to tool schemas, resources, prompts, CLI flags, environment variables, or metric names without an intentional manifest update fails CI.
 
-## 冻结面（1.0 之后只能按下面的流程改）
+## Frozen surface (after 1.0, changes must follow the process below)
 
-| 面 | 内容 | 清单字段 |
+| Surface | Scope | Manifest field |
 |---|---|---|
-| MCP 工具 | 15 个工具的名称与完整 `inputSchema`（参数名、类型、是否必填、默认值、`anyOf` 结构） | `mcp.tools` |
-| MCP 资源 | `rss://subscriptions`、`rss://entries/unread` 的 URI | `mcp.resources` |
-| MCP 提示词 | `daily-digest` | `mcp.prompts` |
-| CLI | 子命令 `serve`/`status`/`digest`/`export-db`/`import-db`，`serve` 的四个参数，默认命令 `serve` | `cli` |
-| 环境变量 | `RSS_MCP_*` 的名称与语义（值域变化不算破坏，重命名算） | `env` |
-| 指标 | `rss_mcp_*` 指标族名称与标签键（新增指标不算破坏，重命名/删除算） | `metrics` |
-| 数据库 schema | 表/列/索引名称；迁移只能加，不能不加迁移就改语义 | —（由迁移测试覆盖） |
+| MCP tools | Names and full `inputSchema` of all 17 tools (parameter names, types, required flags, defaults, `anyOf` structure) | `mcp.tools` |
+| MCP resources | URIs for `rss://subscriptions` and `rss://entries/unread` | `mcp.resources` |
+| MCP prompts | `daily-digest` | `mcp.prompts` |
+| CLI | Subcommands `serve`/`status`/`digest`/`export-db`/`import-db`, the four `serve` flags, and default subcommand `serve` | `cli` |
+| Environment variables | `RSS_MCP_*` names and semantics (widening accepted values is non-breaking; renaming is breaking) | `env` |
+| Metrics | `rss_mcp_*` metric family names and label keys (adding new metrics is non-breaking; renaming or removing is breaking) | `metrics` |
+| Database schema | Table, column, and index names; migrations are additive only and never alter semantics without a migration | — (covered by migration tests) |
 
-**不在冻结面**：工具描述文案、日志文案、面板布局、内部模块结构、README 措辞。
-它们可以随时改，不触发弃用流程。
+**Not frozen**: tool description copy, log phrasing, dashboard layouts, internal module layout, README wording. These may change at any time without deprecation.
 
-## 破坏性变更的定义
+## What counts as a breaking change
 
-- 删除或重命名工具/参数/资源/提示词/子命令/环境变量/指标
-- 把可选参数变必填，或收窄类型（`str` → `int`、去掉 `anyOf` 分支）
-- 改变已冻结响应的字段名或类型；删除字段
-- 改变默认值从而使既有调用的含义变化（例如 `per_feed` 默认 3 → 0）
+- Removing or renaming a tool, parameter, resource, prompt, subcommand, environment variable, or metric
+- Making an optional parameter required, or narrowing its type (`str` → `int`, dropping an `anyOf` branch)
+- Renaming, removing, or changing the type of a frozen response field
+- Changing a default value in a way that alters the meaning of existing calls (e.g. `per_feed` default `3` → `0`)
 
-**以下不算破坏性**：新增工具、新增可选参数、新增响应字段、新增指标、新增环境变量、
-放宽类型、纯文案修改。
+**Non-breaking**: adding tools, optional parameters, response fields, metrics, or environment variables; widening types; documentation or copy edits.
 
-## 弃用流程
+## Deprecation process
 
-1. **标注**：在参数/字段/工具的 docstring 与 README/docs 中标注 `deprecated since 0.x`，
-   并说明替代方案。新增的能力同时提供。
-2. **至少保留一个大版本**：`0.A` 标注 → 最早 `0.A+2` 才能移除（中间必须有一个完整的
-   次版本发布，让宿主有机会升级）。
-3. **记录**：在同一提交里更新 `docs/freeze-manifest.json`，并在 `ROADMAP.md` 的
-   "Deprecations" 段落记一行（标的、替代品、计划移除版本）。
-4. **移除**：删除的同时更新清单与文档；CI 的清单测试保证三处一致。
+1. **Mark**: annotate `deprecated since 0.x` in the docstring and docs/README with the replacement, shipping the replacement at the same time.
+2. **Keep for at least one minor release**: deprecated in `0.A` → earliest removal is `0.A+2` (leaving at least one full minor release for hosts to migrate).
+3. **Record**: update `docs/freeze-manifest.json` in the same commit and add a line under `Deprecations` in `ROADMAP.md` (symbol, replacement, planned removal version).
+4. **Remove**: update the manifest and docs alongside the removal; CI verifies all three stay in sync.
 
-## 版本语义
+## Versioning
 
-- `0.x.y`：`x` 增加 = 新能力/行为变化；`y` 增加 = 修复与文档。
-- `1.0.0` 之后：`MAJOR` 只用于上面定义的破坏性变更，`MINOR` 加能力，`PATCH` 只修 bug。
-- MCP 协议版本追踪：`serverInfo.version` 跟随包版本；协议协商逻辑随 SDK 升级单独测试，
-  协议升级不算本项目的破坏性变更。
+- `0.x.y`: bumping `x` adds features or changes behavior; bumping `y` is fixes and docs.
+- From `1.0.0` onward: `MAJOR` is reserved for breaking changes defined above, `MINOR` adds capabilities, `PATCH` fixes bugs.
+- MCP protocol tracking: `serverInfo.version` follows the package version; protocol negotiation is tested separately on SDK upgrades and is not considered a breaking change of this project.
 
-## 1.0 的进入条件（soak gate）
+## 1.0 entry criteria (soak gate)
 
-全部满足才算达成：
+All five must hold:
 
-1. 自 2026-11-20 起 **连续 14 天**没有 schema 迁移、没有冻结面变更（清单测试即为证据）。
-2. 线上连续 14 天满足：`rss_mcp_up = 1`、`rss_mcp_status_warnings = 0`、无 failing/empty 源。
-3. `verify-backup.sh` 至少成功运行 2 次（每周日），日志里 `status:"ok"`。
-4. 至少 7 天里有实际的 digest 消费（`rss_mcp_digest_delivered_24h > 0` 至少一次），
-   证明增量阅读闭环被真实使用过。
-5. 文档站（`docs/`）覆盖工具参考、部署、可观测性三块，且与清单一致。
+1. **14 consecutive days** since 2026-11-20 with no schema migrations and no frozen-surface changes (proven by the manifest test).
+2. 14 consecutive days in production with `rss_mcp_up = 1`, `rss_mcp_status_warnings = 0`, and no failing or empty feeds.
+3. At least 2 consecutive successful Sunday runs of `verify-backup.sh` logging `status:"ok"`.
+4. Real digest consumption on at least 7 days (`rss_mcp_digest_delivered_24h > 0`), proving the incremental reading loop is exercised in practice.
+5. `docs/` covers tool reference, deployment, and observability, matching the freeze manifest.
 
-任何一条不满足就继续留在 0.x，不为了"发 1.0"而跳过。
+If any criterion is unmet, stay on `0.x` rather than cutting 1.0 early.
 
-## 变更清单的操作方式
+## Updating the freeze manifest
 
 ```bash
-# 改了冻结面之后：更新清单
-uv run python scripts/update_freeze_manifest.py   # （见下）或用 tests 报错逐项手改
-# 校验
+# After an intentional frozen-surface change:
+uv run python scripts/update_freeze_manifest.py   # or edit manual sections (env, metrics, cli) directly
+# Verify:
 uv run pytest tests/test_freeze_manifest.py -q
 ```
 
-> 清单是**手写契约**而不是从代码生成的产物 —— 生成出来的清单永远等于代码，
-> 就失去了"必须显式决定"的意义。测试只负责比对，改不改由人决定。
+> The manifest is a **hand-reviewed contract**, not a build artifact — auto-generating it blindly would defeat the point of explicit review. The test checks parity; a human decides whether the change is deliberate.

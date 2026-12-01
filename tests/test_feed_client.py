@@ -528,7 +528,7 @@ async def test_fetch_feed_returns_error_for_non_ascii_user_agent(monkeypatch):
         "https://example.com/rss.xml",
         etag=None,
         last_modified=None,
-        user_agent="阅读器/1.0",
+        user_agent="reader-\u03c0/1.0",
         entry_cap=10,
     )
     assert result.status == "error"
@@ -730,7 +730,7 @@ async def test_discover_feeds_returns_empty_for_non_ascii_user_agent(monkeypatch
         raise AssertionError("no request should be made")
 
     _install(monkeypatch, handler)
-    assert await discover_feeds("https://example.com/", user_agent="阅读器/1.0") == []
+    assert await discover_feeds("https://example.com/", user_agent="reader-\u03c0/1.0") == []
 
 
 @pytest.mark.asyncio

@@ -100,7 +100,7 @@ async def test_fetch_article_text_returns_none_for_non_ascii_user_agent(monkeypa
 
     _install(monkeypatch, handler)
     assert (
-        await fetch_article_text("https://example.com/posts/1", user_agent="阅读器/1.0")
+        await fetch_article_text("https://example.com/posts/1", user_agent="reader-\u03c0/1.0")
         is None
     )
 

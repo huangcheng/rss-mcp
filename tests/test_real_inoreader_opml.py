@@ -158,12 +158,9 @@ async def test_live_fetch_sample_feeds_then_search_and_read(
     entries = store.list_entries(limit=50)
     assert entries, "expected cached entries from successful fetches"
 
-    # Keyword search over something that often appears in Chinese tech/news feeds
-    hits = store.search_entries("的", limit=20)
-    # Soft: if Chinese particle not indexed oddly, fall back to any title token
-    if not hits and entries[0].title:
-        token = entries[0].title.split()[0][:8]
-        hits = store.search_entries(token, limit=20)
+    # Keyword search using a token from the first cached entry's title
+    token = entries[0].title.split()[0][:8] if entries[0].title else "rss"
+    hits = store.search_entries(token, limit=20)
     assert isinstance(hits, list)
 
     first = entries[0]

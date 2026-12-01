@@ -1599,10 +1599,10 @@ def _parse_utc(value: str | None) -> datetime | None:
 def render_digest(payload: dict[str, Any]) -> str:
     """Markdown for a terminal: grouped by source, newest first."""
     lines = [
-        f"# 未读摘要 · {payload['generated_at']}",
+        f"# Unread Digest · {payload['generated_at']}",
         "",
-        f"待读 {payload['pending']} · 本次 {payload['delivered']} 条"
-        + (f" · 标记已读 {payload['marked_read']}" if payload["marked_read"] else ""),
+        f"Pending {payload['pending']} · Delivered {payload['delivered']}"
+        + (f" · Marked read {payload['marked_read']}" if payload["marked_read"] else ""),
         "",
     ]
     titles = {sub["id"]: sub["title"] or f"#{sub['id']}" for sub in payload["subscriptions"]}
@@ -1610,7 +1610,7 @@ def render_digest(payload: dict[str, Any]) -> str:
     for entry in payload["entries"]:
         grouped.setdefault(entry["subscription_id"], []).append(entry)
     if not grouped:
-        lines.append("_没有新的未读条目。_")
+        lines.append("_No new unread entries._")
         return "\n".join(lines) + "\n"
     for subscription_id, items in grouped.items():
         lines.append(f"## {titles.get(subscription_id, f'#{subscription_id}')}")

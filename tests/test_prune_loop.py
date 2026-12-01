@@ -45,7 +45,7 @@ async def test_prune_loop_runs_without_refresh_interval(monkeypatch):
 
     async with Client(server.create_server(settings)) as client:
         await asyncio.sleep(0.3)
-        subs = await client.call_tool("list_subscriptions", {"tag": "不存在"})
+        subs = await client.call_tool("list_subscriptions", {"tag": "nonexistent"})
     # The prune loop must have removed the 180-day-old entry even though
     # refresh_interval is None (no in-process scheduler).
     conn = connect(settings.db_path)
