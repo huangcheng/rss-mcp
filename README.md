@@ -225,7 +225,7 @@ Optional network tests against a real Inoreader OPML export:
 uv run pytest tests/test_real_inoreader_opml.py -v -s
 ```
 
-They skip when `/Users/huangcheng/Downloads/Cheng-Inoreader-feeds-final-20261016.opml` is missing. Unit tests do not require that file.
+They skip unless `RSS_MCP_TEST_INOREADER_OPML` points at a local Inoreader export. Unit tests do not require that file.
 
 ## License
 

@@ -1,11 +1,13 @@
-"""Live integration against Cheng's Inoreader OPML export.
+"""Live integration against a real Inoreader OPML export.
 
-Requires network. Skips if the OPML file is missing.
+Requires network. Skips unless RSS_MCP_TEST_INOREADER_OPML points at an
+export file on this machine; nothing personal is checked in.
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 
 import pytest
@@ -17,18 +19,18 @@ from rss_mcp.opml import build_opml, parse_opml
 from rss_mcp.server import create_server
 from rss_mcp.store import Store
 
-OPML_PATH = Path(
-    "/Users/huangcheng/Downloads/Cheng-Inoreader-feeds-final-20261016.opml"
-)
+_OPML_ENV = os.environ.get("RSS_MCP_TEST_INOREADER_OPML")
+OPML_PATH: Path | None = Path(_OPML_ENV) if _OPML_ENV else None
 
 pytestmark = pytest.mark.skipif(
-    not OPML_PATH.is_file(),
-    reason=f"OPML not found: {OPML_PATH}",
+    OPML_PATH is None or not OPML_PATH.is_file(),
+    reason="set RSS_MCP_TEST_INOREADER_OPML to a local Inoreader export to run",
 )
 
 
 @pytest.fixture
 def opml_xml() -> str:
+    assert OPML_PATH is not None
     return OPML_PATH.read_text(encoding="utf-8", errors="replace")
 
 
