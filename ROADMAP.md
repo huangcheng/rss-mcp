@@ -136,8 +136,14 @@ Dependency bumps only — the repo's first three Dependabot PRs: `pydantic` 2.14
 Hard block for sources an operator will not expose to agents.
 
 - **`RSS_MCP_BLOCKED_TAGS`**: feeds carrying a blocked tag are never fetched (bulk or by id), are absent from `list_subscriptions` and `rss://subscriptions`, cannot be edited or removed, and their entries cannot be read, marked or starred. No tool argument lifts the block; blocked and absent get the same answer (a "not found" error for one feed, an empty list for `list_entries` / `search_entries`). Stored entries are kept but hidden.
-- The soft `exclude_tags` default (0.8.0) is unchanged; blocking is strictly stronger.
+## 0.9.0 — released 2026-12-01
 
+One tag concept: the soft exclusion layer is removed because the hard block already covers its purpose.
+
+- **Removed `exclude_tags`** from `list_entries`, `search_entries`, `get_digest` and `mark_entry`, and removed `RSS_MCP_DEFAULT_EXCLUDE_TAGS`. Soft exclusion could be lifted by any caller (`exclude_tags=[]`, naming the feed, or passing the tag), so it added no protection over `RSS_MCP_BLOCKED_TAGS`. Pre-1.0 removal without the two-release deprecation window, since only the operator's own agents used the parameter. Callers that still pass `exclude_tags` get a schema error.
+- **`get_digest` `withheld`** now reports `held_entries` only; `excluded_feeds` and `excluded_tags` are gone.
+- Bulk `mark_entry` sweeps (`tag`, `before`, `all`) skip blocked feeds, as before, so catch-up never marks them read.
+- Holds (`hold_entry` / `release_entry`) and `RSS_MCP_BLOCKED_TAGS` are unchanged.
 
 ## Not planned
 

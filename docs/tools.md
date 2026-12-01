@@ -37,11 +37,11 @@ The `rss://subscriptions` resource returns the same payload as `list_subscriptio
 
 | Tool | Parameters |
 |---|---|
-| `list_entries` | `subscription_id`, `unread_only`, `limit`, `since`, `include_duplicates`, `tag`, `starred`, `exclude_tags`, `held_only` |
-| `search_entries` * | `query*`, `subscription_id`, `unread_only`, `limit`, `include_duplicates`, `tag`, `since`, `exclude_tags`, `held_only` |
+| `list_entries` | `subscription_id`, `unread_only`, `limit`, `since`, `include_duplicates`, `tag`, `starred`, `held_only` |
+| `search_entries` * | `query*`, `subscription_id`, `unread_only`, `limit`, `include_duplicates`, `tag`, `since`, `held_only` |
 | `read_entry` * | `entry_id*`, `fetch_full`, `mark_read` |
-| `get_digest` | `since`, `tag`, `max_entries`, `per_feed`, `include_delivered`, `replay_days`, `mark_read`, `exclude_tags` |
-| `mark_entry` | `entry_ids`, `subscription_id`, `read`, `tag`, `before`, `all`, `exclude_tags` |
+| `get_digest` | `since`, `tag`, `max_entries`, `per_feed`, `include_delivered`, `replay_days`, `mark_read` |
+| `mark_entry` | `entry_ids`, `subscription_id`, `read`, `tag`, `before`, `all` |
 | `hold_entry` | `entry_ids`, `batch`, `reason` |
 | `release_entry` * | `entry_ids*` |
 | `star_entry` * | `entry_ids*`, `starred` |
@@ -59,14 +59,13 @@ The `rss://subscriptions` resource returns the same payload as `list_subscriptio
 - Bulk `mark_entry` sweeps (`tag`, `before`, `all`) **never touch starred entries**; pass `entry_ids` explicitly to change them.
 - `read_entry(fetch_full=true)` fetches the original article URL and extracts readable text; `mark_read=true` marks it read in the same call.
 
-### Content guard: `exclude_tags`, holds, and `RSS_MCP_BLOCKED_TAGS`
+### Content guard: `RSS_MCP_BLOCKED_TAGS` and holds
 
-Some downstream model providers (such as DashScope's input moderation) reject an entire request when any single news item trips their filter, and the rejected digest then remains in conversation history so every subsequent turn fails too. Three controls address this:
+Some downstream model providers (such as DashScope's input moderation) reject an entire request when any single news item trips their filter, and the rejected digest then remains in conversation history so every subsequent turn fails too. Two controls address this:
 
-- **Soft tag exclusion (`exclude_tags`)**: tag a feed (e.g. `sensitive`) and `list_entries`, `search_entries`, `get_digest`, and `mark_entry` skip it when that tag is excluded. Set a server-wide default with `RSS_MCP_DEFAULT_EXCLUDE_TAGS=sensitive`; callers can pass `exclude_tags=[]` to opt out or pass a different list to override. Naming a `subscription_id` or passing `tag` equal to an excluded tag counts as an explicit opt-in. Bulk `mark_entry` sweeps skip excluded feeds too, so "mark all read" never silently swallows unseen sensitive items.
+- **Hard block (`RSS_MCP_BLOCKED_TAGS`)**: feeds carrying a blocked tag (e.g. `sensitive`) are never fetched by `fetch_feed` (bulk or by id). Queries naming their `subscription_id` return an empty list for `list_entries` / `search_entries` and "not found" for `fetch_feed` / `mark_entry`; `read_entry` and `star_entry` treat their entries as absent; aggregate views (`get_digest`, `rss://entries/unread`) and bulk `mark_entry` sweeps skip them; `list_subscriptions` and `rss://subscriptions` hide them; and `update_subscription` / `remove_subscription` refuse to modify them (so an agent cannot untag a feed to unblock it). No tool argument (`subscription_id`, `tag`, or an entry id) lifts the block; only the operator changing the environment variable does. Because the Temporal worker discovers feeds via `list_subscriptions`, it stops fetching them as well.
 - **Entry-level hold (`hold_entry` / `release_entry`)**: `hold_entry` quarantines entries out of all lists, search, digests, unread counts, and resources (`read_entry` can still open a held entry by id, and `list_entries(held_only=true)` lists them). Pass `entry_ids`, or pass `batch` (the `batch` value from a `get_digest` response, or `"last"` for the most recent delivery) to hold an entire digest together. Holds survive refetches; `release_entry` undoes them.
-- `get_digest` includes a `withheld` object with counts only (`held_entries`, `excluded_feeds`, `excluded_tags`) and never titles, so an agent knows items were withheld without pulling their text back into context.
-- **Hard block (`RSS_MCP_BLOCKED_TAGS`)**: unlike soft exclusion, feeds carrying a blocked tag are never fetched by `fetch_feed` (bulk or by id). Queries naming their `subscription_id` return an empty list for `list_entries` / `search_entries` and "not found" for `fetch_feed` / `mark_entry`; `read_entry` and `star_entry` treat their entries as absent; aggregate views (`get_digest`, `rss://entries/unread`) omit them; `list_subscriptions` and `rss://subscriptions` hide them; and `update_subscription` / `remove_subscription` refuse to modify them (so an agent cannot untag a feed to unblock it). No tool argument (`exclude_tags=[]`, `subscription_id`, or `tag`) lifts the block. Because the Temporal worker discovers feeds via `list_subscriptions`, it stops fetching them as well.
+- `get_digest` includes a `withheld` object with a count only (`held_entries`) and never titles, so an agent knows items were withheld without pulling their text back into context.
 - **Recommended agent recovery loop**: when a provider returns a moderation error (e.g. `data_inspection_failed`), drop that `get_digest` tool result from the conversation, call `hold_entry(batch="last")`, and retry once.
 
 `rss://entries/unread` returns the unread list; read-state changes (`read_entry`, `mark_entry`, `get_digest(mark_read=true)`) push updates.

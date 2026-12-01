@@ -417,21 +417,6 @@
               "default": null,
               "title": "Starred"
             },
-            "exclude_tags": {
-              "anyOf": [
-                {
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Exclude Tags"
-            },
             "held_only": {
               "default": false,
               "title": "Held Only",
@@ -534,21 +519,6 @@
               "default": null,
               "title": "Since"
             },
-            "exclude_tags": {
-              "anyOf": [
-                {
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Exclude Tags"
-            },
             "held_only": {
               "default": false,
               "title": "Held Only",
@@ -621,21 +591,6 @@
               "default": false,
               "title": "Mark Read",
               "type": "boolean"
-            },
-            "exclude_tags": {
-              "anyOf": [
-                {
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Exclude Tags"
             }
           },
           "title": "get_digestArguments"
@@ -706,21 +661,6 @@
               "default": false,
               "title": "All",
               "type": "boolean"
-            },
-            "exclude_tags": {
-              "anyOf": [
-                {
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Exclude Tags"
             }
           },
           "title": "mark_entryArguments"
@@ -896,8 +836,7 @@
     "RSS_MCP_OTEL_OTLP_ENDPOINT",
     "RSS_MCP_METRICS_TOKEN",
     "RSS_MCP_LOG_FORMAT",
-    "RSS_MCP_BLOCKED_TAGS",
-    "RSS_MCP_DEFAULT_EXCLUDE_TAGS"
+    "RSS_MCP_BLOCKED_TAGS"
   ],
   "metrics": [
     "rss_mcp_up",

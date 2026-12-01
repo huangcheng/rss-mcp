@@ -165,7 +165,6 @@ The container binds `0.0.0.0` internally (required for port mapping), so set `RS
 | `RSS_MCP_DISABLE_AFTER_FAILURES` | `5` (`0` never auto-disable) |
 | `RSS_MCP_RETENTION_DAYS` | unset (keep entries forever) |
 | `RSS_MCP_BLOCKED_TAGS` | unset; comma-separated tags whose feeds are never fetched, listed, edited or read by any caller (no argument lifts it). Blocked feeds look absent. Stored entries stay in the database but are hidden |
-| `RSS_MCP_DEFAULT_EXCLUDE_TAGS` | unset; comma-separated tags (e.g. `sensitive`) whose feeds are left out of `list_entries`, `search_entries`, `get_digest`, `mark_entry` sweeps and `rss://entries/unread` unless the caller passes `exclude_tags` itself |
 | `RSS_MCP_LOG_FORMAT` | unset (human-readable logs); `json` writes one JSON object per line to stderr, with `trace_id`/`span_id` when OTel is on and `mcp_method`/`mcp_name` for HTTP requests |
 | `RSS_MCP_METRICS_TOKEN` | unset (`/metrics` disabled; set it to enable a bearer-protected scrape endpoint) |
 | `RSS_MCP_RATE_LIMIT_PER_MINUTE` | `120` (`0` disables; HTTP only) |

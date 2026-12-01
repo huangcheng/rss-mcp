@@ -1,8 +1,7 @@
 """RSS_MCP_BLOCKED_TAGS: feeds an operator blocks are never fetched or shown.
 
-The soft exclusion (`exclude_tags`) can be lifted by a caller. A blocked tag
-cannot be: no argument, tag, subscription id, entry id, or edit reaches the
-feed. Blocked and absent look the same to a caller.
+No argument, tag, subscription id, entry id, or edit reaches a blocked feed.
+Blocked and absent look the same to a caller.
 """
 
 from __future__ import annotations
@@ -75,7 +74,7 @@ async def test_blocked_feeds_are_never_fetched_by_any_path(make_settings, monkey
 async def test_blocked_feeds_cannot_be_read_or_opted_into(make_settings):
     ids, settings = await _seed_then_block(make_settings)
     async with Client(server_module.create_server(settings)) as client:
-        everything = (await client.call_tool("list_entries", {"exclude_tags": []})).structured_content
+        everything = (await client.call_tool("list_entries", {})).structured_content
         assert "news.example" not in _hosts(everything["entries"])
         assert "safe.example" in _hosts(everything["entries"])
 
@@ -83,14 +82,11 @@ async def test_blocked_feeds_cannot_be_read_or_opted_into(make_settings):
             await client.call_tool("list_entries", {"subscription_id": ids["news.example"]})
         ).structured_content
         assert named["entries"] == []
-        for args in ({"tag": "sensitive"}, {"tag": "sensitive", "exclude_tags": []}):
-            result = (await client.call_tool("list_entries", args)).structured_content
-            assert result["entries"] == [], args
+        by_tag = (await client.call_tool("list_entries", {"tag": "sensitive"})).structured_content
+        assert by_tag["entries"] == []
 
         searched = (
-            await client.call_tool(
-                "search_entries", {"query": "story", "tag": "sensitive", "exclude_tags": []}
-            )
+            await client.call_tool("search_entries", {"query": "story", "tag": "sensitive"})
         ).structured_content
         assert searched["entries"] == []
         by_feed = (
@@ -130,11 +126,9 @@ async def test_blocked_feeds_are_invisible_to_management_and_digests(make_settin
         ).structured_content
         assert removed == {"ok": False}
 
-        digest = (
-            await client.call_tool("get_digest", {"per_feed": 10, "exclude_tags": []})
-        ).structured_content
+        digest = (await client.call_tool("get_digest", {"per_feed": 10})).structured_content
         assert _hosts(digest["entries"]) == {"safe.example"}
-        assert digest["withheld"]["excluded_feeds"] == 0
+        assert "excluded_feeds" not in digest["withheld"]
 
         unread = json.loads((await client.read_resource("rss://entries/unread")).contents[0].text)
         assert _hosts(unread["entries"]) == {"safe.example"}
@@ -143,6 +137,27 @@ async def test_blocked_feeds_are_invisible_to_management_and_digests(make_settin
 
         status = (await client.call_tool("server_status")).structured_content
         assert status["failing_feeds"] == []
+
+
+@pytest.mark.asyncio
+async def test_catch_up_sweeps_leave_blocked_feeds_unread(make_settings):
+    ids, settings = await _seed_then_block(make_settings)
+    async with Client(server_module.create_server(settings)) as client:
+        swept = (await client.call_tool("mark_entry", {"all": True})).structured_content
+        assert swept["updated"] == 3
+        unread = {
+            s["id"]: s["unread_count"]
+            for s in (await client.call_tool("list_subscriptions")).structured_content["subscriptions"]
+        }
+        assert unread == {ids["safe.example"]: 0}
+
+    # Lift the block on the same database: the blocked feed was never swept.
+    async with Client(server_module.create_server(make_settings())) as client:
+        unblocked = {
+            s["id"]: s["unread_count"]
+            for s in (await client.call_tool("list_subscriptions")).structured_content["subscriptions"]
+        }
+        assert unblocked[ids["news.example"]] == 3
 
 
 def test_blocked_tags_come_from_the_environment(monkeypatch):

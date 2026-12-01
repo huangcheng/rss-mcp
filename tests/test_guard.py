@@ -1,10 +1,10 @@
-"""Withholding content a downstream model may reject: tag exclusion and entry holds.
+"""Withholding content a downstream model may reject: entry holds.
 
 DashScope answers `data_inspection_failed` for a whole request when any part of
 the input trips its filter, and the digest then sits in the conversation for
-every later turn. These tests pin the two levers: feeds carrying a tag can be
-left out of aggregate views (by default, via the server setting), and single
-entries can be held back, individually or as the whole digest delivery.
+every later turn. Feeds that must never reach an agent are blocked outright
+(see test_blocked_tags.py). These tests pin the other lever: single entries can
+be held back, individually or as the whole digest delivery.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ import pytest
 from mcp import Client
 
 from rss_mcp import server as server_module
-from rss_mcp.config import Settings, load_settings
+from rss_mcp.config import Settings
 from rss_mcp.feed_client import FetchResult
 from rss_mcp.models import EntryInput
 
@@ -87,88 +87,6 @@ async def _feeds(client: Client) -> dict[str, int]:
 
 def _hosts(entries: list[dict]) -> set[str]:
     return {urlsplit(e["url"]).hostname for e in entries}
-
-
-# --- tag exclusion ----------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_exclude_tags_withholds_feeds_from_aggregate_views(make_settings):
-    async with Client(server_module.create_server(make_settings())) as client:
-        ids = await _feeds(client)
-
-        for name, args in (
-            ("list_entries", {"exclude_tags": ["sensitive"]}),
-            ("search_entries", {"query": "story", "exclude_tags": ["sensitive"]}),
-            ("get_digest", {"exclude_tags": ["sensitive"], "per_feed": 10}),
-        ):
-            payload = (await client.call_tool(name, args)).structured_content
-            assert _hosts(payload["entries"]) == {"safe.example"}, name
-
-        # Naming the feed, or the tag, is an explicit opt-in.
-        by_feed = (
-            await client.call_tool(
-                "list_entries", {"subscription_id": ids["news.example"], "exclude_tags": ["sensitive"]}
-            )
-        ).structured_content
-        assert _hosts(by_feed["entries"]) == {"news.example"}
-        by_tag = (
-            await client.call_tool("list_entries", {"tag": "sensitive", "exclude_tags": ["sensitive"]})
-        ).structured_content
-        assert _hosts(by_tag["entries"]) == {"news.example"}
-        # An empty list withholds nothing.
-        everything = (await client.call_tool("list_entries", {"exclude_tags": []})).structured_content
-        assert _hosts(everything["entries"]) == {"news.example", "safe.example"}
-
-
-@pytest.mark.asyncio
-async def test_server_default_exclude_tags_apply_until_a_caller_opts_in(make_settings):
-    settings = make_settings(default_exclude_tags=("sensitive",))
-    async with Client(server_module.create_server(settings)) as client:
-        await _feeds(client)
-
-        default_view = (await client.call_tool("list_entries")).structured_content
-        assert _hosts(default_view["entries"]) == {"safe.example"}
-        digest = (await client.call_tool("get_digest", {"per_feed": 10})).structured_content
-        assert _hosts(digest["entries"]) == {"safe.example"}
-        assert digest["withheld"]["excluded_tags"] == ["sensitive"]
-        assert digest["withheld"]["excluded_feeds"] == 1
-        resource = json.loads((await client.read_resource("rss://entries/unread")).contents[0].text)
-        assert _hosts(resource["entries"]) == {"safe.example"}
-
-        opted_in = (await client.call_tool("list_entries", {"exclude_tags": []})).structured_content
-        assert "news.example" in _hosts(opted_in["entries"])
-        # The feed is still managed normally.
-        subs = (await client.call_tool("list_subscriptions")).structured_content["subscriptions"]
-        assert len(subs) == 2
-
-
-def test_default_exclude_tags_come_from_the_environment(monkeypatch):
-    monkeypatch.setenv("RSS_MCP_DEFAULT_EXCLUDE_TAGS", " sensitive, adult ,,sensitive")
-    assert load_settings().default_exclude_tags == ("sensitive", "adult")
-    monkeypatch.delenv("RSS_MCP_DEFAULT_EXCLUDE_TAGS")
-    assert load_settings().default_exclude_tags == ()
-
-
-@pytest.mark.asyncio
-async def test_catch_up_sweeps_leave_withheld_feeds_unread(make_settings):
-    settings = make_settings(default_exclude_tags=("sensitive",))
-    async with Client(server_module.create_server(settings)) as client:
-        ids = await _feeds(client)
-
-        swept = (await client.call_tool("mark_entry", {"all": True})).structured_content
-        assert swept["updated"] == 3
-        unread = {
-            s["id"]: s["unread_count"]
-            for s in (await client.call_tool("list_subscriptions")).structured_content["subscriptions"]
-        }
-        assert unread[ids["safe.example"]] == 0
-        assert unread[ids["news.example"]] == 3
-
-        everything = (
-            await client.call_tool("mark_entry", {"all": True, "exclude_tags": []})
-        ).structured_content
-        assert everything["updated"] == 3
 
 
 # --- holds ------------------------------------------------------------------

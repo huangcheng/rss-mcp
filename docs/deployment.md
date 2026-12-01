@@ -127,5 +127,4 @@ rss-mcp import-db --in -       # stdin; --replace
 | `RSS_MCP_OTEL_OTLP_ENDPOINT` | unset | OTLP/HTTP trace endpoint; requires the `[otel]` extra |
 | `RSS_MCP_METRICS_TOKEN` | unset | Bearer token for `/metrics`; when unset, `/metrics` returns 404 |
 | `RSS_MCP_BLOCKED_TAGS` | unset | Comma-separated tags whose feeds are never fetched, listed, edited, or read by any caller (no tool argument lifts it). Blocked feeds look absent; stored entries remain in the database but are hidden |
-| `RSS_MCP_DEFAULT_EXCLUDE_TAGS` | unset | Comma-separated tags whose feeds are excluded by default from lists, search, digests, and bulk sweeps; callers can override with `exclude_tags` |
 | `RSS_MCP_LOG_FORMAT` | unset | Set to `json` for JSON Lines logs on stderr |
