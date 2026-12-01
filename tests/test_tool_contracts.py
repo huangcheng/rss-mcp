@@ -247,6 +247,34 @@ async def test_replay_days_beyond_a_century_is_a_clear_error(settings):
         assert ok.structured_content["entries"] == []
 
 
+@pytest.mark.asyncio
+async def test_id_lists_and_opml_imports_are_capped(settings):
+    """Every id and outline costs synchronous work on the event loop."""
+    async with Client(server_module.create_server(settings)) as client:
+        for name, args in (
+            ("mark_entry", {"entry_ids": list(range(1, 502))}),
+            ("hold_entry", {"entry_ids": list(range(502))}),
+            ("release_entry", {"entry_ids": list(range(502))}),
+            ("star_entry", {"entry_ids": list(range(502))}),
+        ):
+            result = await _call(client, name, args)
+            assert result.is_error and "at most 500 entry ids" in _text(result), name
+        assert (await client.call_tool("mark_entry", {"entry_ids": list(range(500))})).structured_content == {
+            "updated": 0
+        }
+
+        opml = "<opml version='2.0'><body>" + "".join(
+            f"<outline xmlUrl='https://h{i}.example/feed'/>" for i in range(501)
+        )
+        too_big = await client.call_tool("import_opml", {"opml": opml + "</body></opml>"})
+        assert too_big.is_error and "at most 500 outlines" in _text(too_big)
+        fits = "<opml version='2.0'><body>" + "".join(
+            f"<outline xmlUrl='https://h{i}.example/feed'/>" for i in range(500)
+        )
+        added = (await client.call_tool("import_opml", {"opml": fits + "</body></opml>"})).structured_content
+        assert added == {"added": 500, "skipped": 0}
+
+
 # --- NUL bytes --------------------------------------------------------------
 
 

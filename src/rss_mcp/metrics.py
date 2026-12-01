@@ -79,9 +79,10 @@ def render_metrics(
             parts,
             "rss_mcp_tag_pending",
             "gauge",
-            "Undelivered unread entries per tag.",
+            "Undelivered unread entries per tag (the "
+            f"{_MAX_LABELS} largest tags; the rest fold into tag=\"other\").",
         )
-        for tag, count in sorted(reading["by_tag"].items()):
+        for tag, count in _fold(reading["by_tag"]):
             parts.append(f'rss_mcp_tag_pending{{tag="{_escape(tag)}"}} {count}')
 
     _family(parts, "rss_mcp_entries", "gauge", "Cached entries by state.")
@@ -98,11 +99,16 @@ def render_metrics(
 
     hosts = _host_rows(store)
     if hosts:
+        # Caller-chosen hosts and tags are unbounded; the series they produce
+        # are not. The rest fold into one "other" host so a scrape cannot grow
+        # the operator's Prometheus without limit.
+        hosts = _fold_hosts(hosts)
         _family(
             parts,
             "rss_mcp_feed_last_success_timestamp_seconds",
             "gauge",
-            "Unix time of the most recent successful fetch per host.",
+            "Unix time of the most recent successful fetch per host"
+            f" (the {_MAX_LABELS} most failing; the rest fold into host=\"other\").",
         )
         for host, row in sorted(hosts.items()):
             if row["last_success"]:
@@ -192,7 +198,36 @@ def render_metrics(
 
 
 def _escape(value: str) -> str:
-    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r")
+
+
+# Caller-chosen label values (tags, hosts) kept per scrape before folding.
+_MAX_LABELS = 100
+
+
+def _fold(counts: dict[str, int]) -> list[tuple[str, int]]:
+    """The `_MAX_LABELS` largest labels by count; the rest summed as "other"."""
+    ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    kept, rest = ranked[:_MAX_LABELS], ranked[_MAX_LABELS:]
+    if rest:
+        kept.append(("other", sum(count for _, count in rest)))
+    return kept
+
+
+def _fold_hosts(hosts: dict[str, dict[str, int]]) -> dict[str, dict[str, int]]:
+    """Keep the `_MAX_LABELS` hosts with the most failures; fold the rest."""
+    ranked = sorted(
+        hosts.items(),
+        key=lambda item: (-item[1]["failures"], -int(item[1]["last_success"] or 0), item[0]),
+    )
+    kept, rest = ranked[:_MAX_LABELS], ranked[_MAX_LABELS:]
+    folded = dict(kept)
+    if rest:
+        folded["other"] = {
+            "failures": sum(row["failures"] for _, row in rest),
+            "last_success": max((int(row["last_success"] or 0) for _, row in rest), default=0) or None,
+        }
+    return folded
 
 
 def _host_rows(store: Store) -> dict[str, dict[str, int]]:

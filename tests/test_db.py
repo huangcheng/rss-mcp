@@ -6,6 +6,28 @@ import pytest
 from rss_mcp.db import connect, init_db
 
 
+def test_library_files_are_owner_only(tmp_path: Path) -> None:
+    """The library stores per-feed credentials: only its owner may read it,
+    whatever the host umask says."""
+    path = tmp_path / "private" / "rss.db"
+    conn = connect(path)
+    init_db(conn)
+    conn.commit()
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert path.parent.stat().st_mode & 0o777 == 0o700
+    for suffix in ("-wal", "-shm"):
+        sidecar = path.with_name(path.name + suffix)
+        if sidecar.exists():
+            assert sidecar.stat().st_mode & 0o777 == 0o600
+    conn.close()
+
+    # A pre-existing world-readable library is tightened on the next open.
+    path.chmod(0o644)
+    conn = connect(path)
+    assert path.stat().st_mode & 0o777 == 0o600
+    conn.close()
+
+
 def test_init_db_creates_tables(tmp_path: Path) -> None:
     db_path = tmp_path / "rss.db"
     conn = connect(db_path)

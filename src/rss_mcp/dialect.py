@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -154,8 +155,15 @@ class SqliteDialect:
 
     def connect(self, db_path: Path) -> sqlite3.Connection:
         db_path = Path(db_path)
-        db_path.parent.mkdir(parents=True, exist_ok=True)
+        # The library stores per-feed credentials, so only its owner may read
+        # it whatever the host umask says. A directory we create is owner-only;
+        # one that already exists keeps its mode (it may be shared on purpose).
+        # SQLite gives -wal/-shm the database file's mode.
+        db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         conn = sqlite3.connect(db_path)
+        for path in (db_path, db_path.with_name(db_path.name + "-wal"), db_path.with_name(db_path.name + "-shm")):
+            if path.exists():
+                os.chmod(path, 0o600)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout = 5000")
         conn.execute("PRAGMA foreign_keys = ON")

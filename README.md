@@ -86,7 +86,7 @@ Set `RSS_MCP_AUTH_TOKEN` (or `RSS_MCP_AUTH_TOKENS` for several comma-separated t
 
 Without a token the endpoint is unauthenticated: keep the default loopback bind, or put it behind a reverse proxy with auth before exposing it beyond localhost.
 
-The HTTP app also serves an unauthenticated `GET /healthz` (JSON: status, version, subscription count) for monitoring, and applies a per-client sliding-window rate limit (`RSS_MCP_RATE_LIMIT_PER_MINUTE`, default 120, `0` disables; keyed on bearer token or client IP, replies `429` when exceeded).
+The HTTP app also serves an unauthenticated `GET /healthz` (JSON: status, version, subscription count) for monitoring, and applies a per-client sliding-window rate limit (`RSS_MCP_RATE_LIMIT_PER_MINUTE`, default 120, `0` disables; keyed on bearer token or client IP, replies `429` when exceeded). `/healthz` answers from its own bucket, so a caller burning the shared budget cannot silence monitoring.
 
 ### Prometheus metrics
 
@@ -100,7 +100,7 @@ Metrics are state, not traffic — pair them with the OTel spans, which carry ca
 
 ### Backup, restore, and engine migration
 
-`rss-mcp export-db` writes the whole library as JSON Lines (a header, then one object per subscription and per entry, including read/star state and cross-feed duplicate links); `rss-mcp import-db` reads it back. Both use the same engine-agnostic path, so `sqlite -> JSONL -> postgres` (or the reverse) is the documented migration:
+`rss-mcp export-db` writes the whole library as JSON Lines (a header, then one object per subscription and per entry, including read/star state and cross-feed duplicate links); `rss-mcp import-db` reads it back. Both use the same engine-agnostic path, so `sqlite -> JSONL -> postgres` (or the reverse) is the documented migration. The export file is created owner-only (`0600`) and never through a symlink, and `import-db` validates every record the way the tools do (http(s) URLs, sendable headers, JSON list fields) — a bad file is refused as a whole and commits nothing:
 
 ```bash
 rss-mcp export-db --out rss-backup.jsonl          # --out - streams to stdout

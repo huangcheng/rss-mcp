@@ -165,3 +165,63 @@ def test_blocked_tags_come_from_the_environment(monkeypatch):
     assert load_settings().blocked_tags == ("sensitive", "adult")
     monkeypatch.delenv("RSS_MCP_BLOCKED_TAGS")
     assert load_settings().blocked_tags == ()
+
+
+@pytest.mark.asyncio
+async def test_blocked_feeds_stay_out_of_exports_and_duplicate_echoes(make_settings):
+    ids, settings = await _seed_then_block(make_settings)
+    async with Client(server_module.create_server(settings)) as client:
+        exported = (await client.call_tool("export_opml")).structured_content["opml"]
+        assert "safe.example" in exported
+        assert "news.example" not in exported and "sensitive" not in exported
+
+        # Re-adding a blocked feed's URL answers like an unknown feed: none of
+        # its stored record (tags, headers, last error) comes back.
+        echoed = await _call(client, "add_subscription", {"url": "https://news.example/feed.xml"})
+        assert echoed.is_error and "not found" in _err(echoed)
+        assert "sensitive" not in _err(echoed)
+
+        status = (await client.call_tool("server_status")).structured_content
+        assert {key: status["database"][key] for key in (
+            "subscriptions", "entries", "unread", "starred", "filtered", "held", "duplicates_hidden"
+        )} == {
+            "subscriptions": 1,
+            "entries": 3,
+            "unread": 3,
+            "starred": 0,
+            "filtered": 0,
+            "held": 0,
+            "duplicates_hidden": 0,
+        }
+
+
+@pytest.mark.asyncio
+async def test_blocked_entries_cannot_be_held_or_released(make_settings):
+    ids, settings = await _seed_then_block(make_settings)
+    entry_id = _entry_id_for(settings, ids["news.example"])
+    async with Client(server_module.create_server(settings)) as client:
+        held = (await client.call_tool("hold_entry", {"entry_ids": [entry_id]})).structured_content
+        assert held == {"held": 0, "matched": 0}
+        released = (
+            await client.call_tool("release_entry", {"entry_ids": [entry_id]})
+        ).structured_content
+        assert released == {"released": 0}
+        # The batch door answers like the id door: nothing delivered, nothing held.
+        missing = await _call(client, "hold_entry", {"batch": "2026-11-20T00:00:00Z"})
+        assert missing.is_error and "no entries were delivered" in _err(missing)
+
+
+@pytest.mark.asyncio
+async def test_batch_holds_skip_entries_later_blocked(make_settings):
+    async with Client(server_module.create_server(make_settings())) as seed:
+        await _feeds(seed)
+        batch = (await seed.call_tool("get_digest", {"per_feed": 10})).structured_content["batch"]
+    async with Client(server_module.create_server(make_settings(blocked_tags=BLOCK))) as client:
+        held = (await client.call_tool("hold_entry", {"batch": batch})).structured_content
+        assert held == {"held": 3, "matched": 3}
+        reviewed = (await client.call_tool("list_entries", {"held_only": True})).structured_content
+        assert _hosts(reviewed["entries"]) == {"safe.example"}
+    # Lifting the block shows the blocked feed's entries were never held.
+    async with Client(server_module.create_server(make_settings())) as client:
+        reviewed = (await client.call_tool("list_entries", {"held_only": True})).structured_content
+        assert _hosts(reviewed["entries"]) == {"safe.example"}

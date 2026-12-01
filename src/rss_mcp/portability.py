@@ -14,7 +14,14 @@ from datetime import datetime, timezone
 from typing import Any
 
 from rss_mcp.dialect import dialect_for
-from rss_mcp.store import Store
+from rss_mcp.store import (
+    Store,
+    _clean_headers,
+    _clean_keywords,
+    _clean_tags,
+    _clean_user_agent,
+)
+from rss_mcp.url_guard import validate_http_url
 
 FORMAT = "rss-mcp-export"
 FORMAT_VERSION = 1
@@ -172,6 +179,73 @@ def _insert_subscription(conn: Any, record: dict[str, Any]) -> int:
     return int(row["id"])
 
 
+def _json_list(raw: Any, field: str) -> list[Any]:
+    """A JSON-encoded list column as the export stores it (a JSON string)."""
+    if raw is None or raw == "":
+        return []
+    loaded = json.loads(raw) if isinstance(raw, str) else raw
+    if not isinstance(loaded, list):
+        raise ValueError(f"{field} must be a JSON array")
+    return loaded
+
+
+def _string_list(raw: Any, field: str) -> list[str]:
+    items = _json_list(raw, field)
+    if not all(isinstance(item, str) for item in items):
+        raise ValueError(f"{field} must be a JSON array of strings")
+    return items
+
+
+def _validate_subscription(record: dict[str, Any], number: int) -> dict[str, Any]:
+    """A backup is untrusted input: write the shape the tool write path writes.
+
+    Without this a crafted or corrupt export could store a non-http URL, a
+    header value that cannot be sent, or a tags column that is not a JSON
+    array — the last one poisons every subsequent read of the library.
+    """
+    record = dict(record)
+    try:
+        record["url"] = validate_http_url(str(record["url"]), allow_private=True)
+        record["tags"] = json.dumps(_clean_tags(_string_list(record.get("tags"), "tags")))
+        for field in ("include_keywords", "exclude_keywords"):
+            record[field] = json.dumps(_clean_keywords(_string_list(record.get(field), field)))
+        record["skip_days"] = json.dumps(_string_list(record.get("skip_days"), "skip_days"))
+        hours = [
+            item for item in _json_list(record.get("skip_hours"), "skip_hours") if item is not None
+        ]
+        if not all(isinstance(hour, int) and 0 <= hour <= 23 for hour in hours):
+            raise ValueError("skip_hours must be a JSON array of integers 0-23")
+        record["skip_hours"] = json.dumps(hours) if hours else None
+        raw_headers = record.get("headers")
+        headers = (
+            None
+            if raw_headers in (None, "")
+            else json.loads(raw_headers)
+            if isinstance(raw_headers, str)
+            else raw_headers
+        )
+        cleaned = _clean_headers(headers)
+        record["headers"] = json.dumps(cleaned) if cleaned else None
+        if record.get("user_agent") is not None:
+            record["user_agent"] = _clean_user_agent(str(record["user_agent"]))
+    except ValueError as exc:
+        raise ValueError(f"line {number}: invalid subscription record: {exc}") from None
+    return record
+
+
+def _validate_entry(record: dict[str, Any], number: int) -> dict[str, Any]:
+    """Every entry read parses the enclosures column; a non-JSON string there
+    would fail the whole list page on every read."""
+    record = dict(record)
+    raw = record.get("enclosures")
+    if raw not in (None, ""):
+        try:
+            record["enclosures"] = json.dumps(_json_list(raw, "enclosures"))
+        except ValueError as exc:
+            raise ValueError(f"line {number}: invalid entry record: {exc}") from None
+    return record
+
+
 def _insert_entry(conn: Any, record: dict[str, Any], subscription_id: int) -> int:
     columns = [
         "subscription_id",
@@ -290,6 +364,7 @@ def import_lines(conn: Any, lines: Iterable[str], *, replace: bool = False) -> d
         kind = record.get("type")
         if kind == "subscription":
             _require(record, "subscription", number)
+            record = _validate_subscription(record, number)
             existing = conn.execute(
                 "SELECT id FROM subscriptions WHERE url = ?", (record["url"],)
             ).fetchone()
@@ -301,6 +376,7 @@ def import_lines(conn: Any, lines: Iterable[str], *, replace: bool = False) -> d
             summary["subscriptions_added"] += 1
         elif kind == "entry":
             _require(record, "entry", number)
+            record = _validate_entry(record, number)
             original_subscription = int(record["subscription_id"])
             if original_subscription not in subscription_ids:
                 raise ValueError(

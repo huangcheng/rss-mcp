@@ -56,7 +56,7 @@ The `rss://subscriptions` resource returns the same payload as `list_subscriptio
   - `replay_days=N` re-delivers entries whose previous delivery is older than `N` days
   - `mark_read=true` marks the returned entries read (**starred entries are untouched**) and notifies `rss://entries/unread`
   - `delivered`, `marked_read`, and `pending` report how many were returned, how many were marked read, and how many undelivered unread entries remain
-- Bulk `mark_entry` sweeps (`tag`, `before`, `all`) **never touch starred entries**; pass `entry_ids` explicitly to change them.
+- Bulk `mark_entry` sweeps (`tag`, `before`, `all`) **never touch starred entries**; pass `entry_ids` explicitly to change them. `entry_ids` accepts at most 500 ids per call (`mark_entry`, `hold_entry`, `release_entry`, `star_entry`).
 - `read_entry(fetch_full=true)` fetches the original article URL and extracts readable text; `mark_read=true` marks it read in the same call.
 
 ### Content guard: `RSS_MCP_BLOCKED_TAGS` and holds
@@ -77,8 +77,8 @@ Some downstream model providers (such as DashScope's input moderation) reject an
 | `import_opml` * | `opml*` |
 | `export_opml` | — |
 
-- `import_opml` turns OPML folder names into tags and skips URLs that are already subscribed.
-- `export_opml` writes standard OPML ready for other feed readers.
+- `import_opml` turns OPML folder names into tags and skips URLs that are already subscribed; at most 500 outlines per call.
+- `export_opml` writes standard OPML ready for other feed readers. Like every other reader it withholds feeds carrying a blocked tag.
 - For full database portability (including read/starred state, delivery history, and duplicate links), use the CLI `rss-mcp export-db` and `rss-mcp import-db` — see [deployment.md](./deployment.md#backup-and-restore).
 
 ## Prompt

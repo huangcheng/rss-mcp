@@ -144,6 +144,31 @@ async def test_first_bulk_fetch_with_interval_never_fetched(server_settings: Set
 
 
 @pytest.mark.asyncio
+async def test_feed_fetch_is_bounded_in_total_time(server_settings: Settings, monkeypatch) -> None:
+    """An origin that never finishes a response is cut off and counts as a
+    failure, instead of holding a refresh slot forever."""
+    import asyncio
+
+    from rss_mcp import server
+
+    store = _seed(server_settings)
+    drip = store.add_subscription("https://drip.example/f")
+
+    async def dripping(url: str, **kwargs) -> FetchResult:
+        await asyncio.sleep(30)
+        return _ok()
+
+    monkeypatch.setattr(server, "fetch_feed", dripping)
+    monkeypatch.setattr(server, "_FETCH_TOTAL_SECONDS", 0.05)
+    async with Client(server.create_server(server_settings)) as client:
+        summary = await client.call_tool("fetch_feed", {})
+
+    row = summary.structured_content["results"][0]
+    assert row["status"] == "error" and "exceeded" in row["error"]
+    assert store.get_subscription(drip.id).failure_count == 1
+
+
+@pytest.mark.asyncio
 async def test_non_positive_interval_clears_on_both_paths(server_settings: Settings) -> None:
     from rss_mcp.server import create_server
 

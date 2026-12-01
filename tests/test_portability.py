@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -370,3 +371,97 @@ def test_export_import_preserves_last_item_count(tmp_path):
     dst_conn.close()
     assert restored is not None
     assert restored.last_item_count == 0
+
+
+def _export(*records: dict) -> list[str]:
+    header = {"type": "rss-mcp-export", "version": 1, "engine": "sqlite"}
+    return [json.dumps(header), *(json.dumps(record) for record in records)]
+
+
+_GOOD = {"type": "subscription", "id": 1, "url": "https://good.example/feed"}
+
+
+def test_import_validates_records_like_the_write_path(tmp_path):
+    """A backup is untrusted: nothing the tools would reject gets stored, and a
+    rejected line commits nothing (the load is one transaction)."""
+    conn, store = _open(_settings(tmp_path))
+    for bad in (
+        {**_GOOD, "tags": "POISON-NOT-JSON"},
+        {**_GOOD, "tags": json.dumps({"sensitive": 1})},
+        {**_GOOD, "headers": json.dumps({"Authorization": "Bearer dummy\r\nX-Injected: 1"})},
+        {**_GOOD, "headers": '{"Authorization": "dummy",'},
+        {**_GOOD, "user_agent": "rss-mcp\r\nX-Injected: 1"},
+        {**_GOOD, "url": "javascript:alert(1)"},
+        {**_GOOD, "skip_hours": json.dumps([24])},
+    ):
+        with pytest.raises(ValueError, match="line 2: invalid subscription record"):
+            import_lines(conn, _export(bad))
+        conn.rollback()
+        assert store.list_subscriptions() == []
+
+    with pytest.raises(ValueError, match="line 3: invalid entry record"):
+        import_lines(
+            conn,
+            _export(
+                _GOOD,
+                {
+                    "type": "entry",
+                    "id": 10,
+                    "subscription_id": 1,
+                    "guid": "g",
+                    "fetched_at": "2026-11-01T00:00:00Z",
+                    "enclosures": "this-is-not-json",
+                },
+            ),
+        )
+    conn.rollback()
+
+    import_lines(
+        conn,
+        _export(
+            {
+                **_GOOD,
+                "url": "  https://good.example/feed  ",
+                "tags": json.dumps([" news ", "news"]),
+                "headers": json.dumps({"Authorization": "Bearer dummy"}),
+                "skip_hours": json.dumps([9, 9]),
+            },
+            {
+                "type": "entry",
+                "id": 10,
+                "subscription_id": 1,
+                "guid": "g",
+                "fetched_at": "2026-11-01T00:00:00Z",
+                "enclosures": json.dumps([{"url": "https://good.example/a.mp3", "type": "audio/mpeg", "length": 1}]),
+            },
+        ),
+    )
+    restored = store.get_subscription(1)
+    assert restored.url == "https://good.example/feed"
+    assert restored.tags == ["news"]
+    assert restored.headers == {"Authorization": "Bearer dummy"}
+    assert restored.skip_hours == [9, 9]
+    assert store.list_entries(subscription_id=1, limit=10)[0].enclosures[0]["type"] == "audio/mpeg"
+    conn.close()
+
+
+def test_export_file_is_owner_only_and_never_follows_symlinks(tmp_path):
+    """The export carries stored credentials: owner-only whatever the umask
+    says, and never through a symlink somebody else planted."""
+    from rss_mcp import server as server_module
+
+    target = tmp_path / "export.jsonl"
+    previous = os.umask(0o022)
+    try:
+        with server_module._output_stream(str(target)) as handle:
+            handle.write('{"type": "rss-mcp-export", "version": 1}\n')
+    finally:
+        os.umask(previous)
+    assert os.stat(target).st_mode & 0o777 == 0o600
+
+    link = tmp_path / "link.jsonl"
+    link.symlink_to(target)
+    with pytest.raises(SystemExit, match="cannot write"):
+        with server_module._output_stream(str(link)):
+            pass
+    assert target.read_text() == '{"type": "rss-mcp-export", "version": 1}\n'

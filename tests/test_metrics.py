@@ -177,6 +177,40 @@ async def test_metrics_route_requires_its_own_token(tmp_path):
     assert "rss_mcp_up 1" in response.text
 
 
+def test_tag_and_host_series_are_capped(tmp_path):
+    """Caller-chosen labels are unbounded; the series they produce are not."""
+    settings = _settings(tmp_path)
+    conn, store = _open(settings)
+    many_tags = store.add_subscription(
+        "https://many.example/feed", tags=[f"tag{i:03d}" for i in range(150)]
+    )
+    store.upsert_entries(
+        many_tags.id, [EntryInput(guid="g", url="https://many.example/1", title="t")]
+    )
+    for i in range(150):
+        store.add_subscription(f"https://h{i:03d}.example/feed")
+
+    body = render_metrics(settings, store)
+    tag_series = [line for line in body.splitlines() if line.startswith("rss_mcp_tag_pending{")]
+    host_series = [
+        line for line in body.splitlines() if line.startswith("rss_mcp_feed_consecutive_failures{")
+    ]
+    assert len(tag_series) == 101
+    assert 'rss_mcp_tag_pending{tag="other"} 50' in tag_series
+    assert len(host_series) == 101
+    assert any('host="other"' in line for line in host_series)
+
+    # A carriage return in a label is escaped like a newline.
+    cr_settings = _settings(tmp_path / "cr")
+    cr_conn, cr_store = _open(cr_settings)
+    cr = cr_store.add_subscription("https://cr.example/feed", tags=["x\ry"])
+    cr_store.upsert_entries(cr.id, [EntryInput(guid="g", url="https://cr.example/1", title="t")])
+    rendered = render_metrics(cr_settings, cr_store)
+    cr_conn.close()
+    assert 'rss_mcp_tag_pending{tag="x\\ry"} 1' in rendered
+    assert "\r" not in rendered
+
+
 def test_metrics_escapes_host_label(tmp_path):
     settings = _settings(tmp_path)
     conn, store = _open(settings)

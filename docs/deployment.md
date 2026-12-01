@@ -51,7 +51,7 @@ RSS_MCP_DB_URL=postgresql://rss:pass@postgres:5432/rss
 
 Choose one of two drivers:
 
-1. **In-process**: `RSS_MCP_REFRESH_INTERVAL=900` (seconds). Good for a single container.
+1. **In-process**: `RSS_MCP_REFRESH_INTERVAL=900` (seconds). Good for a single container. Each feed fetch is bounded to 90 s in total — an origin that drips bytes forever is cut off and counts as a failure.
 2. **Temporal** (recommended; durable across restarts): see `deploy/temporal/` for a self-hosted compose stack.
    - The worker calls the MCP HTTP endpoint, fanning out one child workflow per feed under `RefreshAllWorkflow`.
    - Retry policy: 1m → 1h, up to 5 attempts; `OverlapPolicy=Skip` prevents overlapping rounds.
@@ -86,6 +86,8 @@ rss-mcp export-db --out small.jsonl --no-content
 rss-mcp import-db --in backup.jsonl             # merges by URL/guid, idempotent
 rss-mcp import-db --in backup.jsonl --replace   # wipes and reloads in one transaction; bad input leaves DB intact
 ```
+
+Exports carry stored per-feed credentials (the `headers` column), so `export-db` creates the file owner-only (`0600`) and refuses to write through a symlink; the SQLite library and its `-wal`/`-shm` files are `0600` as well. Keep backups that way too.
 
 ## Upgrades
 

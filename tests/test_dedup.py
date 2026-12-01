@@ -376,3 +376,61 @@ def test_reupsert_changed_url_to_unique_clears_stale_duplicate_of(store):
     assert {e.guid for e in visible} == {"a1", "b1"}
     b1 = next(e for e in visible if e.guid == "b1")
     assert b1.duplicate_of is None
+
+
+def _copy(guid: str, url: str) -> EntryInput:
+    return EntryInput(guid=guid, url=url, title="Shared story", published_at="2026-11-01T00:00:00Z")
+
+
+def _own_copy(store: Store, subscription_id: int):
+    return store.list_entries(subscription_id=subscription_id, include_duplicates=True, limit=10)[0]
+
+
+def test_tagging_a_keeper_blocked_promotes_the_visible_copy(tmp_path: Path):
+    """A copy readers cannot see (operator-blocked feed) never holds the seat."""
+    conn = connect(tmp_path / "dedup.db")
+    init_db(conn)
+    store = Store(conn)
+    a = store.add_subscription("https://a.example/feed.xml")
+    b = store.add_subscription("https://b.example/feed.xml")
+    store.upsert_entries(a.id, [_copy("a1", "https://x.example/shared")])
+    store.upsert_entries(b.id, [_copy("b1", "https://x.example/shared")])
+    assert _own_copy(store, b.id).duplicate_of is not None
+
+    operator = Store(conn, maintain=False, withheld_tags=("sensitive",))
+    operator.update_subscription(a.id, tags=["sensitive"])
+    assert _own_copy(store, b.id).duplicate_of is None
+    assert [e.guid for e in store.list_entries(exclude_tags=["sensitive"], limit=10)] == ["b1"]
+
+
+def test_startup_healing_honours_blocked_tags(tmp_path: Path):
+    conn = connect(tmp_path / "dedup.db")
+    init_db(conn)
+    store = Store(conn)
+    a = store.add_subscription("https://a.example/feed.xml")
+    b = store.add_subscription("https://b.example/feed.xml")
+    store.upsert_entries(a.id, [_copy("a1", "https://x.example/shared")])
+    store.upsert_entries(b.id, [_copy("b1", "https://x.example/shared")])
+    # Blocked behind the store's back (a restored backup, an older server):
+    # nothing has healed yet, so b's copy still shadows.
+    conn.execute("UPDATE subscriptions SET tags = ? WHERE id = ?", ('["sensitive"]', a.id))
+    conn.commit()
+    assert _own_copy(store, b.id).duplicate_of is not None
+
+    Store(conn, withheld_tags=("sensitive",))  # startup healing releases, then re-elects
+    assert _own_copy(store, b.id).duplicate_of is None
+
+
+def test_blocked_feed_copy_is_never_elected_keeper(tmp_path: Path):
+    conn = connect(tmp_path / "dedup.db")
+    init_db(conn)
+    store = Store(conn)
+    a = store.add_subscription("https://a.example/feed.xml")
+    store.upsert_entries(a.id, [_copy("a1", "https://x.example/a-only")])
+    conn.execute("UPDATE subscriptions SET tags = ? WHERE id = ?", ('["sensitive"]', a.id))
+    conn.commit()
+
+    operator = Store(conn, maintain=False, withheld_tags=("sensitive",))
+    c = operator.add_subscription("https://c.example/feed.xml")
+    operator.upsert_entries(c.id, [_copy("c1", "https://x.example/a-only")])
+    assert _own_copy(operator, c.id).duplicate_of is None

@@ -37,7 +37,7 @@ from starlette.responses import JSONResponse, PlainTextResponse, Response
 from rss_mcp import __version__
 from rss_mcp.config import Settings, load_settings
 from rss_mcp.db import connect_db, init_db
-from rss_mcp.feed_client import discover_feeds, fetch_feed
+from rss_mcp.feed_client import FetchResult, discover_feeds, fetch_feed
 from rss_mcp.logging_setup import configure_logging, request_context
 from rss_mcp.metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE
 from rss_mcp.metrics import render_from_settings
@@ -61,6 +61,14 @@ _MAX_FETCH_INTERVAL = 2_147_483_647
 # Row ids are 64-bit; a larger number can never match, and handing it to the
 # database raises instead of answering "not found".
 _MAX_ROW_ID = 2**63 - 1
+# Entry ids accepted per tool call, and OPML outlines per import: every one
+# costs synchronous work on the shared event loop.
+_MAX_ENTRY_IDS = 500
+_MAX_OPML_OUTLINES = 500
+# A feed fetch is bounded in total, not only per network read: an origin that
+# drips bytes just under the read timeout would otherwise hold a refresh slot
+# forever. Mirrors the Temporal driver's per-feed bound.
+_FETCH_TOTAL_SECONDS = 90.0
 # replay_days feeds timedelta arithmetic; a century is already "replay all".
 _MAX_REPLAY_DAYS = 36_500
 # List-style payloads carry a preview of the summary, not all of it: feeds that
@@ -115,7 +123,16 @@ def _row_id(value: int) -> int:
 
 
 def _row_ids(values: list[int]) -> list[int]:
+    if len(values) > _MAX_ENTRY_IDS:
+        # Each id costs a lookup on the shared event loop; a cap keeps one call
+        # from monopolizing it.
+        raise ToolError(f"at most {_MAX_ENTRY_IDS} entry ids per call")
     return [value for value in values if 0 <= value <= _MAX_ROW_ID]
+
+
+def _log_safe(value: str | None) -> str:
+    """Request-derived text for a log message, escaped so it stays on one line."""
+    return (value or "").encode("unicode_escape").decode("ascii")
 
 
 def _validate_fetch_interval(fetch_interval: int | None) -> None:
@@ -267,15 +284,28 @@ async def _refresh(app: _App, sub: Subscription) -> dict[str, Any]:
             "rss.feed.host": host,
         },
     ) as span:
-        result = await fetch_feed(
-            sub.url,
-            etag=sub.etag,
-            last_modified=sub.last_modified,
-            user_agent=sub.user_agent or app.settings.user_agent,
-            headers=sub.headers,
-            entry_cap=app.settings.fetch_entry_cap,
-            timeout=30.0,
-        )
+        try:
+            with anyio.fail_after(_FETCH_TOTAL_SECONDS):
+                result = await fetch_feed(
+                    sub.url,
+                    etag=sub.etag,
+                    last_modified=sub.last_modified,
+                    user_agent=sub.user_agent or app.settings.user_agent,
+                    headers=sub.headers,
+                    entry_cap=app.settings.fetch_entry_cap,
+                    timeout=30.0,
+                )
+        except TimeoutError:
+            # Counts as a failure like any other, so backoff and auto-disable
+            # can retire an origin that never finishes a response.
+            result = FetchResult(
+                status="error",
+                entries=[],
+                etag=None,
+                last_modified=None,
+                feed_title=None,
+                error=f"fetch exceeded {_FETCH_TOTAL_SECONDS:g}s",
+            )
         span.set_attribute("rss.fetch.status", result.status)
         if result.error:
             span.set_attribute("rss.fetch.error", result.error)
@@ -427,7 +457,7 @@ async def _prune_loop(app: _App) -> None:
             # table, which is exactly how a leaked read transaction turned into
             # a hung /healthz (2026-11-21).
             conn = connect_db(app.settings, autocommit=True)
-            store = Store(conn)
+            store = Store(conn, withheld_tags=app.settings.blocked_tags)
             removed = _prune(_App(settings=app.settings, store=store))
             # Record every cycle, including no-ops: a silent zero-match DELETE
             # is exactly what status and /metrics must be able to expose.
@@ -459,7 +489,7 @@ def _app_lifespan(settings: Settings, holder: dict[str, _App], events: InMemoryS
         # SHARE on everything it read, blocking later DDL (2026-11-21).
         conn = connect_db(settings, autocommit=True)
         try:
-            app = _App(settings=settings, store=Store(conn), events=events)
+            app = _App(settings=settings, store=Store(conn, withheld_tags=settings.blocked_tags), events=events)
             holder["app"] = app
             if settings.refresh_interval or settings.retention_days:
                 async with anyio.create_task_group() as tg:
@@ -654,7 +684,12 @@ class _RateLimitMiddleware:
                                 return "tok:" + hashlib.sha256(candidate).hexdigest()[:16]
                     break
         client = scope.get("client") or ("unknown", 0)
-        return "ip:" + hashlib.sha256(str(client[0]).encode("utf-8")).hexdigest()[:16]
+        key = "ip:" + hashlib.sha256(str(client[0]).encode("utf-8")).hexdigest()[:16]
+        # Health probes answer from their own bucket: a caller burning the
+        # shared budget must not take monitoring down with it.
+        if scope.get("path") == "/healthz":
+            return "probe:" + key
+        return key
 
     def _drop(self, key: str) -> None:
         self._hits.pop(key, None)
@@ -687,7 +722,7 @@ class _RateLimitMiddleware:
                 logger.warning(
                     "rate limit exceeded: client=%s path=%s limit=%d/min",
                     key,
-                    scope.get("path"),
+                    _log_safe(scope.get("path")),
                     self._per_minute,
                 )
             response = JSONResponse({"error": "rate limit exceeded"}, status_code=429)
@@ -726,7 +761,7 @@ class _AuthFailureLog:
             await self._app(scope, receive, send)
             return
         caller = self._caller(scope)
-        path = scope.get("path")
+        path = _log_safe(scope.get("path"))
 
         async def send_wrapper(message: Any) -> None:
             if message["type"] == "http.response.start" and message["status"] == 401:
@@ -1048,6 +1083,10 @@ def create_server(settings: Settings | None = None) -> MCPServer:
             )
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
+        # Repeating a blocked feed's URL must not hand back its stored record
+        # (headers, errors): blocked and absent look the same to a caller.
+        if _is_blocked(app.settings, sub.tags):
+            raise ToolError(f"subscription not found: {sub.url}")
         await _notify(app, _SUBSCRIPTIONS_URI)
         return asdict(sub)
 
@@ -1317,7 +1356,12 @@ def create_server(settings: Settings | None = None) -> MCPServer:
         app = _app(ctx)
         if bool(entry_ids) == bool(batch):
             raise ToolError("provide exactly one of entry_ids or batch")
-        ids = _row_ids(entry_ids) if entry_ids else app.store.delivery_batch_ids(batch.strip())
+        delivered = _row_ids(entry_ids) if entry_ids else app.store.delivery_batch_ids(batch.strip())
+        if batch and not delivered:
+            raise ToolError(f"no entries were delivered in batch: {batch}")
+        # Both doors resolve to entry ids, and neither may hold what a caller
+        # cannot see (a blocked feed's entries stay untouched and uncounted).
+        ids = _visible_entry_ids(app, delivered)
         if batch and not ids:
             raise ToolError(f"no entries were delivered in batch: {batch}")
         held = app.store.hold_entries(ids, reason)
@@ -1329,7 +1373,7 @@ def create_server(settings: Settings | None = None) -> MCPServer:
     async def release_entry(entry_ids: list[int], *, ctx: Context) -> dict[str, Any]:
         """Undo hold_entry so the entries appear in digests, lists and search again. Unknown or not-held ids are skipped."""
         app = _app(ctx)
-        released = app.store.release_entries(_row_ids(entry_ids))
+        released = app.store.release_entries(_visible_entry_ids(app, entry_ids))
         if released:
             await _notify(app, _UNREAD_URI, _SUBSCRIPTIONS_URI)
         return {"released": released}
@@ -1354,6 +1398,8 @@ def create_server(settings: Settings | None = None) -> MCPServer:
             feeds = parse_opml(opml)
         except ParseError as exc:
             raise ToolError("invalid OPML") from exc
+        if len(feeds) > _MAX_OPML_OUTLINES:
+            raise ToolError(f"at most {_MAX_OPML_OUTLINES} outlines per import")
         app = _app(ctx)
         known = {sub.id for sub in app.store.list_subscriptions()}
         added = 0
@@ -1376,7 +1422,12 @@ def create_server(settings: Settings | None = None) -> MCPServer:
     @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
     async def export_opml(*, ctx: Context) -> dict[str, Any]:
         """Export subscriptions as an OPML document, grouped by first tag."""
-        return {"opml": build_opml(_app(ctx).store.list_subscriptions())}
+        app = _app(ctx)
+        # Every reader withholds blocked feeds; the export is a reader too.
+        visible = [
+            sub for sub in app.store.list_subscriptions() if not _is_blocked(app.settings, sub.tags)
+        ]
+        return {"opml": build_opml(visible)}
 
     @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))
     async def discover_feed(url: str, *, ctx: Context) -> dict[str, Any]:
@@ -1494,8 +1545,18 @@ def _output_stream(path: str) -> Iterator[Any]:
     if path == "-":
         yield sys.stdout
         return
-    with open(path, "w", encoding="utf-8") as handle:
+    # The export carries stored per-feed credentials: owner-only whatever the
+    # umask says, and never through a symlink somebody else planted.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as exc:
+        raise SystemExit(f"rss-mcp: cannot write {path}: {exc.strerror or exc}") from None
+    handle = os.fdopen(fd, "w", encoding="utf-8")
+    try:
         yield handle
+    finally:
+        handle.close()
 
 
 def _run_export(settings: Settings, args: Any) -> None:
@@ -1566,6 +1627,15 @@ def _parse_utc(value: str | None) -> datetime | None:
         return None
 
 
+_TERMINAL_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]")
+
+
+def _terminal_safe(value: str | None) -> str:
+    """Feed-derived text for a terminal: no control characters or bidi
+    overrides survive to steer the operator's display."""
+    return _TERMINAL_CONTROL.sub("", value or "")
+
+
 def render_digest(payload: dict[str, Any]) -> str:
     """Markdown for a terminal: grouped by source, newest first."""
     lines = [
@@ -1575,7 +1645,9 @@ def render_digest(payload: dict[str, Any]) -> str:
         + (f" · Marked read {payload['marked_read']}" if payload["marked_read"] else ""),
         "",
     ]
-    titles = {sub["id"]: sub["title"] or f"#{sub['id']}" for sub in payload["subscriptions"]}
+    titles = {
+        sub["id"]: _terminal_safe(sub["title"] or f"#{sub['id']}") for sub in payload["subscriptions"]
+    }
     grouped: dict[int, list[dict[str, Any]]] = {}
     for entry in payload["entries"]:
         grouped.setdefault(entry["subscription_id"], []).append(entry)
@@ -1587,12 +1659,13 @@ def render_digest(payload: dict[str, Any]) -> str:
         for entry in items:
             age = _age_label(entry.get("published_at"))
             suffix = f" · {age}" if age else ""
-            entry_title = (entry.get("title") or "").strip() or entry.get("url") or "(untitled)"
+            url = _terminal_safe(entry.get("url"))
+            entry_title = _terminal_safe(entry.get("title")).strip() or url or "(untitled)"
             if entry.get("url"):
-                lines.append(f"- [{entry_title}]({entry['url']}){suffix}")
+                lines.append(f"- [{entry_title}]({url}){suffix}")
             else:
                 lines.append(f"- {entry_title}{suffix}")
-            summary = (entry.get("summary") or "").strip().replace("\n", " ")
+            summary = _terminal_safe(entry.get("summary")).strip().replace("\n", " ")
             if summary:
                 lines.append(f"  {summary[:160]}")
         lines.append("")
@@ -1609,7 +1682,7 @@ def _run_digest(settings: Settings, args: Any) -> None:
     conn = connect_db(settings, autocommit=True)
     try:
         init_db(conn)
-        app = _App(settings=settings, store=Store(conn))
+        app = _App(settings=settings, store=Store(conn, withheld_tags=settings.blocked_tags))
         try:
             payload, _marked = asyncio.run(_assemble_digest(
                 app,

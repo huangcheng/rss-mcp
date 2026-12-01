@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -82,10 +83,23 @@ def _utc_now() -> str:
 
 
 def _tags_from_column(raw: str | None) -> list[str]:
+    """The policy view of a tags column: a JSON array of strings.
+
+    A backup may carry any string here (import used to write it verbatim), and
+    every blocked-tag gate reads this list. A scalar string is one tag, not
+    one tag per character; anything else is not a tag list and reads as none,
+    so a malformed row can never turn a blocked tag into a different one.
+    """
     if not raw:
         return []
     loaded = json.loads(raw)
-    return list(loaded)
+    if isinstance(loaded, str):
+        return [loaded]
+    if isinstance(loaded, list):
+        return [item for item in loaded if isinstance(item, str)]
+    if isinstance(loaded, dict):
+        return [key for key in loaded if isinstance(key, str)]
+    return []
 
 
 def _clean_keywords(keywords: list[str] | None) -> list[str]:
@@ -251,9 +265,13 @@ def _subscription_from_row(row: Any) -> Subscription:
 class Store:
     """Engine-agnostic storage; SQL dialect differences live in the dialect layer."""
 
-    def __init__(self, conn: Any, *, maintain: bool = True) -> None:
+    def __init__(self, conn: Any, *, maintain: bool = True, withheld_tags: Sequence[str] = ()) -> None:
         self._conn = conn
         self._dialect = dialect_for(conn)
+        # Operator-blocked feed tags (RSS_MCP_BLOCKED_TAGS). Keeper election
+        # treats a blocked feed's copy like a muted or filtered one: readers
+        # cannot see it, so it must not hold the winning seat.
+        self._withheld_tags = tuple(dict.fromkeys(withheld_tags))
         if not maintain:
             # Read-only consumers (metrics scrapes) skip the healing passes:
             # they are idempotent, already run at startup, and cost a full
@@ -265,6 +283,13 @@ class Store:
         self._release_shadowed_keepers()
         self._conn.commit()
         self._reelect_keepers()
+
+    def _keeper_blocked(self, alias: str) -> tuple[str, list[object]]:
+        """`(<feed carries a withheld tag>)` for a joined subscriptions alias."""
+        if not self._withheld_tags:
+            return "", []
+        tests = " OR ".join(self._dialect.tags_exists(alias) for _ in self._withheld_tags)
+        return f"({tests})", list(self._withheld_tags)
 
     def _backfill_canonical_keys(self) -> None:
         rows = self._conn.execute(
@@ -279,34 +304,42 @@ class Store:
         self._conn.commit()
 
     def _release_shadowed_keepers(self) -> None:
-        # A keeper readers cannot see (keyword-filtered entry, muted feed) must
-        # not suppress the visible copies of the same article.
+        # A keeper readers cannot see (keyword-filtered entry, muted or
+        # blocked feed) must not suppress the visible copies of the same
+        # article.
+        blocked, params = self._keeper_blocked("s")
+        blocked_sql = f" OR {blocked}" if blocked else ""
         self._conn.execute(
-            """UPDATE entries SET duplicate_of = NULL
+            f"""UPDATE entries SET duplicate_of = NULL
                WHERE duplicate_of IS NOT NULL
                  AND duplicate_of IN (
                      SELECT k.id FROM entries AS k
                      JOIN subscriptions AS s ON s.id = k.subscription_id
-                     WHERE k.filtered = 1 OR k.held = 1 OR s.muted = 1
-                 )"""
+                     WHERE k.filtered = 1 OR k.held = 1 OR s.muted = 1{blocked_sql}
+                 )""",
+            params,
         )
 
     def _reelect_keepers(self) -> None:
         # After a keeper dies (FK SET NULL) several copies can be revealed at
         # once; re-elect the earliest surviving cross-feed copy per key. URL
         # identity is authoritative here, so no time window is applied.
-        # Candidates must be visible: unfiltered and not in a muted feed.
-        self._conn.execute(
-            """UPDATE entries SET duplicate_of = (
-                   SELECT MIN(e2.id) FROM entries AS e2
-                   JOIN subscriptions AS s2 ON s2.id = e2.subscription_id
-                   WHERE e2.canonical_url = entries.canonical_url
+        # Candidates must be visible: unfiltered, not held, and in neither a
+        # muted nor a blocked feed.
+        blocked, blocked_params = self._keeper_blocked("s2")
+        visible_sql = f" AND NOT {blocked}" if blocked else ""
+        candidate = f"""e2.canonical_url = entries.canonical_url
                      AND e2.id < entries.id
                      AND e2.duplicate_of IS NULL
                      AND e2.filtered = 0
                      AND e2.held = 0
-                     AND s2.muted = 0
-                     AND e2.subscription_id != entries.subscription_id
+                     AND s2.muted = 0{visible_sql}
+                     AND e2.subscription_id != entries.subscription_id"""
+        self._conn.execute(
+            f"""UPDATE entries SET duplicate_of = (
+                   SELECT MIN(e2.id) FROM entries AS e2
+                   JOIN subscriptions AS s2 ON s2.id = e2.subscription_id
+                   WHERE {candidate}
                )
                WHERE duplicate_of IS NULL
                  AND canonical_url IS NOT NULL
@@ -314,14 +347,9 @@ class Store:
                  AND EXISTS (
                    SELECT 1 FROM entries AS e2
                    JOIN subscriptions AS s2 ON s2.id = e2.subscription_id
-                   WHERE e2.canonical_url = entries.canonical_url
-                     AND e2.id < entries.id
-                     AND e2.duplicate_of IS NULL
-                     AND e2.filtered = 0
-                     AND e2.held = 0
-                     AND s2.muted = 0
-                     AND e2.subscription_id != entries.subscription_id
-                 )"""
+                   WHERE {candidate}
+                 )""",
+            [*blocked_params, *blocked_params],
         )
         self._conn.commit()
 
@@ -457,23 +485,43 @@ class Store:
     def engine(self) -> str:
         return self._dialect.name
 
-    def stats(self) -> dict[str, int]:
-        """Library-wide counts in one statement.
+    def stats(self, *, exclude_tags: Sequence[str] | None = None) -> dict[str, int]:
+        """Library-wide counts in one statement, optionally scoped to the feeds
+        a caller may see (feeds carrying an excluded tag are left out).
 
         Feed health buckets are owned by `status.feed_health`, which applies a
         precedence (disabled beats failing beats muted) that a set of
         independent COUNTs cannot express; keeping them here too allowed the
         two to disagree.
         """
+        withheld = tuple(dict.fromkeys(exclude_tags or ()))
+        feed_hidden, entry_hidden = "", ""
+        params: list[object] = []
+        if withheld:
+            tests = " OR ".join(self._dialect.tags_exists("xs") for _ in withheld)
+            feed_hidden = (
+                " AND NOT EXISTS (SELECT 1 FROM subscriptions AS xs"
+                f" WHERE xs.id = s.id AND ({tests}))"
+            )
+            entry_hidden = (
+                " AND NOT EXISTS (SELECT 1 FROM subscriptions AS xs"
+                f" WHERE xs.id = e.subscription_id AND ({tests}))"
+            )
+            params = list(withheld)
         row = self._conn.execute(
-            """SELECT
-                   (SELECT COUNT(*) FROM subscriptions) AS subscriptions,
-                   (SELECT COUNT(*) FROM entries) AS entries,
-                   (SELECT COUNT(*) FROM entries WHERE filtered = 1) AS entries_filtered,
-                   (SELECT COUNT(*) FROM entries WHERE held = 1) AS entries_held,
-                   (SELECT COUNT(*) FROM entries WHERE duplicate_of IS NOT NULL)
-                       AS entries_duplicates,
-                   (SELECT COUNT(*) FROM entry_state WHERE starred = 1) AS entries_starred,
+            f"""SELECT
+                   (SELECT COUNT(*) FROM subscriptions AS s WHERE 1 = 1{feed_hidden})
+                       AS subscriptions,
+                   (SELECT COUNT(*) FROM entries AS e WHERE 1 = 1{entry_hidden}) AS entries,
+                   (SELECT COUNT(*) FROM entries AS e WHERE e.filtered = 1{entry_hidden})
+                       AS entries_filtered,
+                   (SELECT COUNT(*) FROM entries AS e WHERE e.held = 1{entry_hidden})
+                       AS entries_held,
+                   (SELECT COUNT(*) FROM entries AS e
+                    WHERE e.duplicate_of IS NOT NULL{entry_hidden}) AS entries_duplicates,
+                   (SELECT COUNT(*) FROM entry_state AS es
+                    JOIN entries AS e ON e.id = es.entry_id
+                    WHERE es.starred = 1{entry_hidden}) AS entries_starred,
                    (SELECT COUNT(*)
                       FROM entries AS e
                       LEFT JOIN entry_state AS es ON es.entry_id = e.id
@@ -482,9 +530,10 @@ class Store:
                        AND e.filtered = 0
                        AND e.held = 0
                        AND NOT EXISTS (SELECT 1 FROM subscriptions AS ms
-                                        WHERE ms.id = e.subscription_id AND ms.muted = 1))
+                                        WHERE ms.id = e.subscription_id AND ms.muted = 1)
+                       {entry_hidden})
                        AS entries_unread""",
-            (),
+            params * 7,
         ).fetchone()
         return {key: int(row[key]) for key in row.keys()}
 
@@ -688,8 +737,9 @@ class Store:
         rules_changed = include_keywords is not None or exclude_keywords is not None
         if cursor.rowcount > 0 and rules_changed:
             self.reevaluate_filters(subscription_id)
-        elif cursor.rowcount > 0 and muted is not None:
-            # Mute only changes which keepers readers can see, not entry flags.
+        elif cursor.rowcount > 0 and (muted is not None or tags is not None):
+            # Mute and blocked tags only change which keepers readers can see,
+            # not entry flags.
             self._release_shadowed_keepers()
             self._conn.commit()
             self._reelect_keepers()
@@ -801,18 +851,21 @@ class Store:
         window = timedelta(days=_DEDUP_WINDOW_DAYS)
         lo = (anchor_dt - window).strftime("%Y-%m-%dT%H:%M:%SZ")
         hi = (anchor_dt + window).strftime("%Y-%m-%dT%H:%M:%SZ")
+        # The keeper must be one readers can see: not in a muted or blocked feed.
+        blocked, blocked_params = self._keeper_blocked("s")
+        visible_sql = f" AND NOT {blocked}" if blocked else ""
         row = self._conn.execute(
-            """SELECT e.id FROM entries AS e
+            f"""SELECT e.id FROM entries AS e
                JOIN subscriptions AS s ON s.id = e.subscription_id
                WHERE e.canonical_url = ?
                  AND e.subscription_id != ?
                  AND e.duplicate_of IS NULL
                  AND e.filtered = 0
                  AND e.held = 0
-                 AND s.muted = 0
+                 AND s.muted = 0{visible_sql}
                  AND COALESCE(e.published_at, e.fetched_at) BETWEEN ? AND ?
                ORDER BY e.id LIMIT 1""",
-            (key, subscription_id, lo, hi),
+            (key, subscription_id, *blocked_params, lo, hi),
         ).fetchone()
         return row["id"] if row is not None else None
 

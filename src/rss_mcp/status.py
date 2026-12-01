@@ -196,7 +196,8 @@ def status_payload(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     now = now or datetime.now(timezone.utc)
-    counts = store.stats()
+    # Scoped like every other reader: counts never reveal a blocked feed exists.
+    counts = store.stats(exclude_tags=settings.blocked_tags)
     subscriptions = [
         sub
         for sub in store.list_subscriptions()

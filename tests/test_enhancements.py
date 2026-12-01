@@ -452,6 +452,71 @@ async def test_rate_limit_returns_429_after_cap(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_health_probe_has_its_own_rate_bucket(tmp_path):
+    """Burning the shared budget must not take monitoring down with it."""
+    settings = _settings(tmp_path, rate_limit_per_minute=3)
+    async with _http_app_endpoint(settings) as base:
+        async with httpx.AsyncClient() as http:
+            burned = [(await http.get(f"{base}/metrics")).status_code for _ in range(4)]
+            probe = await http.get(f"{base}/healthz")
+    assert burned[-1] == 429
+    assert probe.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_log_line_cannot_be_forged_via_the_path(tmp_path, caplog):
+    """The request path is URL-decoded before it reaches the message; control
+    characters are escaped so one request stays one log line."""
+    import logging
+
+    settings = _settings(tmp_path, rate_limit_per_minute=1)
+    with caplog.at_level(logging.WARNING, logger="rss_mcp"):
+        async with _http_app_endpoint(settings) as base:
+            async with httpx.AsyncClient() as http:
+                # The forged path is not /healthz, so it shares the general
+                # bucket: the first request spends it, the second is refused.
+                await http.get(f"{base}/healthz%0A%0DWARNING%20forged")
+                response = await http.get(f"{base}/healthz%0A%0DWARNING%20forged")
+    assert response.status_code == 429
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if "rate limit exceeded" in record.getMessage()
+    ]
+    assert messages, "the 429 must be logged"
+    assert all("\n" not in message and "\r" not in message for message in messages)
+    assert any("/healthz\\n\\rWARNING forged" in message for message in messages)
+
+
+def test_digest_renderer_neutralizes_terminal_control_characters():
+    from rss_mcp import server as server_module
+
+    assert server_module._log_safe("/healthz\n\rforged") == "/healthz\\n\\rforged"
+    payload = {
+        "generated_at": "2026-12-01T00:00:00Z",
+        "pending": 1,
+        "delivered": 1,
+        "marked_read": 0,
+        "subscriptions": [{"id": 1, "title": "Feed\x1b]0;PWNED\x07 Name"}],
+        "entries": [
+            {
+                "id": 1,
+                "subscription_id": 1,
+                "title": "Breaking\x1b[2J\x1b[H News",
+                "url": "https://e.example/a\x1b]0;url\x07",
+                "summary": "line1\rOVER\x1b[31m red \u202etext",
+                "published_at": None,
+            }
+        ],
+    }
+    rendered = server_module.render_digest(payload)
+    for control in ("\x1b", "\x07", "\r", "\u202e"):
+        assert control not in rendered
+    assert "Feed]0;PWNED Name" in rendered
+    assert "https://e.example/a]0;url" in rendered
+
+
+@pytest.mark.asyncio
 async def test_rate_limit_logs_rejection_at_most_once_a_minute(caplog):
     from rss_mcp.server import _RateLimitMiddleware
 

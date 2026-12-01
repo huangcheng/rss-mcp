@@ -225,3 +225,20 @@ def test_update_fetch_meta_persists_conditional_headers(store: Store) -> None:
     assert untouched is not None
     assert untouched.last_error == "timeout"
     assert untouched.last_fetched_at == "2026-01-04T00:00:00Z"
+
+
+def test_tags_column_policy_view_coerces_odd_shapes(conn, store):
+    """A backup can leave any string in the tags column; a scalar is one tag,
+    not one tag per character, and non-strings are not tags."""
+    sub = store.add_subscription("https://example.com/feed", tags=["news"])
+    for column, expected in (
+        ('"sensitive"', ["sensitive"]),
+        ("[1, true, null]", []),
+        ('["a", "b", 3]', ["a", "b"]),
+        ('{"sensitive": 1}', ["sensitive"]),
+        ("7", []),
+        ("null", []),
+    ):
+        conn.execute("UPDATE subscriptions SET tags = ? WHERE id = ?", (column, sub.id))
+        conn.commit()
+        assert store.get_subscription(sub.id).tags == expected, column
