@@ -8,6 +8,14 @@ from urllib.parse import SplitResult, urlsplit, urlunsplit
 import httpx
 
 _METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata.goog"})
+# Instance metadata services that do not live in the link-local range.
+_METADATA_ADDRESSES = frozenset(
+    {
+        ipaddress.IPv4Address("169.254.169.254"),
+        ipaddress.IPv4Address("100.100.100.200"),
+        ipaddress.IPv6Address("fd00:ec2::254"),
+    }
+)
 _PRIVATE_SUFFIXES = (".localhost", ".local", ".internal")
 _MAX_REDIRECTS = 10
 
@@ -16,10 +24,37 @@ def _normalized_host(hostname: str) -> str:
     return hostname.rstrip(".").lower()
 
 
+def _ipv4_from_parts(parts: list[str]) -> ipaddress.IPv4Address | None:
+    """inet_aton-style dotted forms (`127.1`, `0177.0.0.1`) that name an address
+    the way the OS resolver would read them: a leading zero means octal."""
+    numbers = [int(part, 8) if len(part) > 1 and part.startswith("0") else int(part) for part in parts]
+    if len(numbers) == 2:
+        numbers = [numbers[0], numbers[1] >> 16, numbers[1] >> 8 & 0xFF, numbers[1] & 0xFF]
+    elif len(numbers) == 3:
+        numbers = [numbers[0], numbers[1], numbers[2] >> 8, numbers[2] & 0xFF]
+    try:
+        return ipaddress.IPv4Address(".".join(str(n) for n in numbers))
+    except ValueError:
+        return None
+
+
 def _parse_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """The address a host literal names, in any spelling the OS resolver would
+    accept (dotted, decimal, hex, or shortened dotted)."""
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
+        ip = None
+    if ip is None:
+        parts = host.split(".")
+        if len(parts) == 1:
+            try:
+                ip = ipaddress.IPv4Address(int(host, 16 if host.lower().startswith("0x") else 10))
+            except ValueError:
+                ip = None
+        elif 2 <= len(parts) <= 4 and all(part.isdigit() for part in parts):
+            ip = _ipv4_from_parts(parts)
+    if ip is None:
         return None
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         return ip.ipv4_mapped
@@ -27,7 +62,7 @@ def _parse_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None
 
 
 def _check_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_private: bool) -> None:
-    if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+    if ip in _METADATA_ADDRESSES or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
         raise ValueError(f"blocked address: {ip}")
     if not allow_private and (ip.is_loopback or ip.is_private or ip.is_reserved or not ip.is_global):
         raise ValueError(f"blocked private address: {ip}")
@@ -131,8 +166,10 @@ async def ensure_safe_target(
     loop = asyncio.get_running_loop()
     try:
         infos = await loop.getaddrinfo(host, None, type=socket.SOCK_STREAM)
-    except OSError:
-        return cleaned
+    except OSError as exc:
+        # Failing open here would let an attacker-controlled name that stops
+        # resolving mid-attack skip the private-address check entirely.
+        raise ValueError(f"could not resolve host: {host}") from exc
     for info in infos:
         addr = info[4][0].split("%", 1)[0]
         ip = _parse_ip(addr)

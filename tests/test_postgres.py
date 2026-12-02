@@ -159,7 +159,7 @@ def test_healthz_reports_ok_on_postgres(pg_url):
     assert response.status_code == 200
     payload = response.json()
     assert payload["status"] == "ok"
-    assert payload["subscriptions"] == 1
+    assert "subscriptions" not in payload  # only the metrics credential sees the count
 
 
 def test_null_published_at_orders_last(pg_store):

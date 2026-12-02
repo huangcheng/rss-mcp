@@ -33,7 +33,7 @@ docker run -d --name rss-mcp -p 127.0.0.1:8000:8000 \
 ```
 
 - The image sets `ENTRYPOINT ["rss-mcp"]` and `CMD ["serve", "--transport", "streamable-http", ...]`, so `docker run <image> status` runs a self-check directly.
-- Authentication: `RSS_MCP_AUTH_TOKEN` (single token) or `RSS_MCP_AUTH_TOKENS` (comma-separated list for rotation). When unset, bearer auth is **disabled** (HTTP `/mcp` allows unauthenticated requests), so always set a token or place an authenticating proxy in front before exposing beyond loopback. `/metrics` uses a separate policy: if `RSS_MCP_METRICS_TOKEN` is unset, the route returns 404.
+- Authentication: `RSS_MCP_AUTH_TOKEN` (single token) or `RSS_MCP_AUTH_TOKENS` (comma-separated list for rotation). When unset, bearer auth is **disabled** and the server refuses to start on a non-loopback bind (`--host 0.0.0.0`, as in the image CMD) unless `RSS_MCP_ALLOW_UNAUTH=1` says an authenticating proxy fronts it; loopback binds stay open for local use. `/metrics` uses a separate policy: if `RSS_MCP_METRICS_TOKEN` is unset, the route returns 404.
 - Reverse proxy: forward `POST`/`GET`/`DELETE /mcp` and `GET /healthz`; keep `/metrics` internal.
 - Protocol negotiation: the same endpoint serves both MCP 2026-07-28 (stateless per-request `POST`) and ≤2025-11-25 (`initialize` handshake), selected automatically from headers and `_meta`.
 
@@ -129,4 +129,5 @@ rss-mcp import-db --in -       # stdin; --replace
 | `RSS_MCP_OTEL_OTLP_ENDPOINT` | unset | OTLP/HTTP trace endpoint; requires the `[otel]` extra |
 | `RSS_MCP_METRICS_TOKEN` | unset | Bearer token for `/metrics`; when unset, `/metrics` returns 404 |
 | `RSS_MCP_BLOCKED_TAGS` | unset | Comma-separated tags whose feeds are never fetched, listed, edited, or read by any caller (no tool argument lifts it). Blocked feeds look absent; stored entries remain in the database but are hidden |
+| `RSS_MCP_ALLOW_UNAUTH` | unset | `1` allows streamable-HTTP without a bearer token on a non-loopback bind; otherwise that combination is refused at startup (for deployments behind an authenticating proxy) |
 | `RSS_MCP_LOG_FORMAT` | unset | Set to `json` for JSON Lines logs on stderr |

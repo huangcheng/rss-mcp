@@ -86,7 +86,7 @@ Set `RSS_MCP_AUTH_TOKEN` (or `RSS_MCP_AUTH_TOKENS` for several comma-separated t
 
 Without a token the endpoint is unauthenticated: keep the default loopback bind, or put it behind a reverse proxy with auth before exposing it beyond localhost.
 
-The HTTP app also serves an unauthenticated `GET /healthz` (JSON: status, version, subscription count) for monitoring, and applies a per-client sliding-window rate limit (`RSS_MCP_RATE_LIMIT_PER_MINUTE`, default 120, `0` disables; keyed on bearer token or client IP, replies `429` when exceeded). `/healthz` answers from its own bucket, so a caller burning the shared budget cannot silence monitoring.
+The HTTP app also serves an unauthenticated `GET /healthz` (JSON: status and version; the subscription count only to the metrics bearer) for monitoring, and applies a per-client sliding-window rate limit (`RSS_MCP_RATE_LIMIT_PER_MINUTE`, default 120, `0` disables; keyed on bearer token or client IP, replies `429` when exceeded). `/healthz` answers from its own bucket, so a caller burning the shared budget cannot silence monitoring.
 
 ### Prometheus metrics
 
@@ -165,6 +165,7 @@ The container binds `0.0.0.0` internally (required for port mapping), so set `RS
 | `RSS_MCP_DISABLE_AFTER_FAILURES` | `5` (`0` never auto-disable) |
 | `RSS_MCP_RETENTION_DAYS` | unset (keep entries forever) |
 | `RSS_MCP_BLOCKED_TAGS` | unset; comma-separated tags whose feeds are never fetched, listed, edited or read by any caller (no argument lifts it). Blocked feeds look absent. Stored entries stay in the database but are hidden |
+| `RSS_MCP_ALLOW_UNAUTH` | unset; set `1` to serve streamable-HTTP **without** a bearer token on a non-loopback bind. Without it the server refuses that combination at startup — use it only behind an authenticating proxy |
 | `RSS_MCP_LOG_FORMAT` | unset (human-readable logs); `json` writes one JSON object per line to stderr, with `trace_id`/`span_id` when OTel is on and `mcp_method`/`mcp_name` for HTTP requests |
 | `RSS_MCP_METRICS_TOKEN` | unset (`/metrics` disabled; set it to enable a bearer-protected scrape endpoint) |
 | `RSS_MCP_RATE_LIMIT_PER_MINUTE` | `120` (`0` disables; HTTP only) |
@@ -190,7 +191,7 @@ Both engines implement the same behavior: subscriptions, entries, read/star stat
 - `remove_subscription` — Delete a subscription and its cached entries.
 - `list_subscriptions` — List subscriptions with unread counts and fetch health, optionally filtered by `tag`. `failing_only=true` returns errored/auto-disabled feeds, each with a `remediation` hint (retry, set a browser `user_agent`, or remove + re-add).
 - `server_status` — Self-inspection in one call: database counts (entries/unread/starred/filtered/hidden duplicates), feed-health buckets (including feeds that fetch fine but store nothing), scheduling and retention configuration, the last prune run, a `reading` section (`pending`, `delivered_24h`, per-tag pending), feeds needing attention, and a `warnings` list (stalled fetching, retention that never ran, failing feeds, empty feeds). Empty warnings means nothing looks wrong. The same payload backs `rss-mcp status` and `/metrics`.
-- `fetch_feed` — Fetch one subscription, or every subscription concurrently when the id is omitted (disabled, backing-off, inside-`fetch_interval`/RSS-`ttl`, or in RSS `skipHours`/`skipDays` windows are skipped in bulk; fetching by id re-enables and bypasses the gates).
+- `fetch_feed` — Fetch one subscription, or every subscription concurrently when the id is omitted (disabled, backing-off, inside-`fetch_interval`/RSS-`ttl`, or in RSS `skipHours`/`skipDays` windows are skipped in bulk; fetching by id bypasses the interval and hint gates but, like bulk, skips a disabled feed — re-enable it explicitly with `update_subscription(disabled=false)`).
 - `list_entries` — List cached entries (article bodies omitted). Cross-feed duplicates and keyword-filtered entries are hidden; muted subscriptions drop out of aggregate views (explicit `subscription_id` keeps them). Filter by `tag` or `starred`; `since` accepts ISO 8601. Limit falls back to the server default and is clamped.
 - `read_entry` — Return one entry with full content and enclosures. `fetch_full` replaces content only when article text is returned. `mark_read` marks it read.
 - `search_entries` — Full-text search over cached title, summary, and content, bm25-ranked with a plain-text match `snippet` (bodies omitted; use `read_entry` for full text). Filter by `tag` or `since` (ISO 8601). Duplicates, filtered entries, and muted feeds are excluded exactly like `list_entries`.

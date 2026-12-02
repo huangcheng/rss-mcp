@@ -836,7 +836,8 @@
     "RSS_MCP_OTEL_OTLP_ENDPOINT",
     "RSS_MCP_METRICS_TOKEN",
     "RSS_MCP_LOG_FORMAT",
-    "RSS_MCP_BLOCKED_TAGS"
+    "RSS_MCP_BLOCKED_TAGS",
+    "RSS_MCP_ALLOW_UNAUTH"
   ],
   "metrics": [
     "rss_mcp_up",

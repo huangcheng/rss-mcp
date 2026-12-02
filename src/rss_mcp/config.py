@@ -30,6 +30,10 @@ def _optional_int_env(name: str) -> int | None:
     return value if value > 0 else None
 
 
+def _bool_env(name: str) -> bool:
+    return (os.environ.get(name) or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 @dataclass(frozen=True)
 class Settings:
     db_path: Path
@@ -50,6 +54,9 @@ class Settings:
     # Tags whose feeds are never fetched or shown to any caller. No tool
     # argument can lift this.
     blocked_tags: tuple[str, ...] = ()
+    # Serve streamable-HTTP without a bearer token on a non-loopback bind.
+    # Only for deployments fronted by an authenticating proxy.
+    allow_unauth: bool = False
 
     def tokens(self) -> list[str]:
         combined = list(self.auth_tokens)
@@ -100,4 +107,5 @@ def load_settings() -> Settings:
         otel_otlp_endpoint=(os.environ.get("RSS_MCP_OTEL_OTLP_ENDPOINT") or "").strip() or None,
         metrics_token=(os.environ.get("RSS_MCP_METRICS_TOKEN") or "").strip() or None,
         blocked_tags=_tag_list_env("RSS_MCP_BLOCKED_TAGS"),
+        allow_unauth=_bool_env("RSS_MCP_ALLOW_UNAUTH"),
     )

@@ -377,7 +377,17 @@ class Store:
             else "DO NOTHING"
         )
         changed = 0
-        for entry_id in dict.fromkeys(entry_ids):
+        # Every copy of a handed-out article was delivered, not just the visible
+        # one: otherwise a later re-election re-offers the same article.
+        ids = list(dict.fromkeys(entry_ids))
+        marks = ",".join("?" for _ in ids)
+        ids += [
+            row["id"]
+            for row in self._conn.execute(
+                f"SELECT id FROM entries WHERE duplicate_of IN ({marks})", ids
+            )
+        ]
+        for entry_id in dict.fromkeys(ids):
             cursor = self._conn.execute(
                 "INSERT INTO digest_deliveries (entry_id, delivered_at) VALUES (?, ?)"
                 f" ON CONFLICT(entry_id) {conflict}",

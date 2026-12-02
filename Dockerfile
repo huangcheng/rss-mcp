@@ -1,12 +1,16 @@
 FROM python:3.13-slim
 
 WORKDIR /app
-COPY pyproject.toml README.md LICENSE ./
+# Dependencies come from uv.lock (hash-pinned, the same resolution CI tests),
+# not from a fresh pip resolve at build time.
+RUN pip install --no-cache-dir 'uv==0.11.28'
+COPY pyproject.toml README.md LICENSE uv.lock ./
 COPY src ./src
-RUN pip install --no-cache-dir '.[postgres,otel]' \
+RUN uv sync --frozen --no-dev --no-editable --extra postgres --extra otel \
     && useradd --create-home --uid 10001 rss \
     && mkdir -p /data && chown rss:rss /data
 
+ENV PATH="/app/.venv/bin:$PATH"
 USER rss
 ENV RSS_MCP_DB=/data/rss.db
 VOLUME /data

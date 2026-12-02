@@ -434,3 +434,21 @@ def test_blocked_feed_copy_is_never_elected_keeper(tmp_path: Path):
     c = operator.add_subscription("https://c.example/feed.xml")
     operator.upsert_entries(c.id, [_copy("c1", "https://x.example/a-only")])
     assert _own_copy(operator, c.id).duplicate_of is None
+
+
+def test_delivering_an_article_records_its_shadowed_copies_too(tmp_path: Path):
+    """Otherwise a later re-election re-offers an article the reader already saw."""
+    conn = connect(tmp_path / "dedup.db")
+    init_db(conn)
+    store = Store(conn)
+    a = store.add_subscription("https://a.example/feed.xml")
+    b = store.add_subscription("https://b.example/feed.xml")
+    store.upsert_entries(a.id, [_copy("a1", "https://x.example/shared")])
+    store.upsert_entries(b.id, [_copy("b1", "https://x.example/shared")])
+    keeper, copy = _own_copy(store, a.id), _own_copy(store, b.id)
+    assert copy.duplicate_of == keeper.id
+
+    assert store.record_deliveries([keeper.id]) == 2
+    delivered = {row["entry_id"] for row in conn.execute("SELECT entry_id FROM digest_deliveries")}
+    assert delivered == {keeper.id, copy.id}
+    conn.close()

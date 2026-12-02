@@ -1,16 +1,22 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from urllib.parse import urljoin
 
+import anyio
 import httpx
 from lxml import html as lxml_html
 from readability import Document
 
 from rss_mcp.url_guard import MAX_REDIRECTS, ensure_safe_target, validate_http_url
 
+logger = logging.getLogger(__name__)
 MAX_ARTICLE_BYTES = 5 * 1024 * 1024
+# lxml has no parse deadline: a hostile document can keep a worker thread busy
+# for minutes. The caller gives up after this and falls back to the summary.
+_EXTRACT_SECONDS = 30.0
 _WHITESPACE = re.compile(r"[^\S\n]+")
 _BLANK_LINES = re.compile(r"\n{3,}")
 _BLOCK_TAGS = frozenset(
@@ -155,6 +161,12 @@ async def fetch_article_text(
     if not body or not body.strip() or not _looks_textual(body):
         return None
     try:
-        return await asyncio.to_thread(_extract_sync, body, final_url)
+        with anyio.fail_after(_EXTRACT_SECONDS):
+            return await asyncio.to_thread(_extract_sync, body, final_url)
+    except TimeoutError:
+        # The parse itself cannot be interrupted; the caller stops waiting and
+        # the executor thread finishes on its own.
+        logger.warning("article extraction exceeded %.0fs: %s", _EXTRACT_SECONDS, final_url)
+        return None
     except Exception:
         return None

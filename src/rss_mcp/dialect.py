@@ -187,7 +187,13 @@ class SqliteDialect:
         _record_fingerprint(conn, fingerprint)
 
     def tags_exists(self, alias: str) -> str:
-        return f"EXISTS (SELECT 1 FROM json_each({alias}.tags) WHERE value = ?)"
+        # One bound parameter per tag. A tags column that is not an array (a
+        # restored backup may hold one) is read the way the Python policy view
+        # reads it: object keys and a lone scalar count as tags, never values.
+        return (
+            f"EXISTS (SELECT 1 FROM json_each({alias}.tags)"
+            f" WHERE CASE WHEN json_type({alias}.tags) = 'object' THEN key ELSE value END = ?)"
+        )
 
     def search_sql(
         self,
@@ -399,9 +405,15 @@ class PostgresDialect:
             conn.commit()
 
     def tags_exists(self, alias: str) -> str:
+        # One bound parameter per tag; object keys and a lone scalar count as
+        # tags (matching the Python policy view) instead of failing the query.
         return (
-            f"EXISTS (SELECT 1 FROM jsonb_array_elements_text({alias}.tags::jsonb) AS t(value)"
-            " WHERE t.value = ?)"
+            f"EXISTS (SELECT 1 FROM jsonb_array_elements_text(CASE jsonb_typeof({alias}.tags::jsonb)"
+            f" WHEN 'object' THEN (SELECT COALESCE(jsonb_agg(k), '[]'::jsonb)"
+            f" FROM jsonb_object_keys({alias}.tags::jsonb) AS k)"
+            f" WHEN 'array' THEN {alias}.tags::jsonb"
+            f" WHEN 'string' THEN jsonb_build_array({alias}.tags::jsonb #>> '{{}}')"
+            " ELSE '[]'::jsonb END) AS t(value) WHERE t.value = ?)"
         )
 
     def search_sql(

@@ -55,6 +55,7 @@ def _patch_http_main(monkeypatch: pytest.MonkeyPatch) -> dict:
 def test_main_streamable_http_passes_host_port_path(monkeypatch: pytest.MonkeyPatch) -> None:
     from rss_mcp import server
 
+    monkeypatch.setenv("RSS_MCP_AUTH_TOKEN", "sekrit")
     recorded = _patch_http_main(monkeypatch)
     server.main(
         [
@@ -70,6 +71,34 @@ def test_main_streamable_http_passes_host_port_path(monkeypatch: pytest.MonkeyPa
     )
     assert recorded["build"] == {"server": "server-instance", "path": "/rss", "host": "0.0.0.0"}
     assert recorded["run"] == {"app": recorded["sentinel"], "host": "0.0.0.0", "port": 9123}
+
+
+def test_main_refuses_an_open_public_bind(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No token on a non-loopback bind is a deployment mistake; the fix is a
+    token, a loopback bind, or an explicit acknowledgement for a proxy front."""
+    from rss_mcp import server
+
+    recorded = _patch_http_main(monkeypatch)
+    for name in ("RSS_MCP_AUTH_TOKEN", "RSS_MCP_AUTH_TOKENS", "RSS_MCP_ALLOW_UNAUTH"):
+        monkeypatch.delenv(name, raising=False)
+    with pytest.raises(SystemExit, match="RSS_MCP_ALLOW_UNAUTH"):
+        server.main(["--transport", "streamable-http", "--host", "0.0.0.0"])
+    assert "build" not in recorded
+
+    monkeypatch.setenv("RSS_MCP_ALLOW_UNAUTH", "1")
+    server.main(["--transport", "streamable-http", "--host", "0.0.0.0"])
+    assert recorded["build"]["host"] == "0.0.0.0"
+
+
+def test_main_serves_loopback_without_a_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    from rss_mcp import server
+
+    recorded = _patch_http_main(monkeypatch)
+    for name in ("RSS_MCP_AUTH_TOKEN", "RSS_MCP_AUTH_TOKENS", "RSS_MCP_ALLOW_UNAUTH"):
+        monkeypatch.delenv(name, raising=False)
+    server.main(["--transport", "streamable-http", "--host", "127.0.0.1"])
+    assert recorded["build"]["host"] == "127.0.0.1"
+    assert recorded["run"] == {"app": recorded["sentinel"], "host": "127.0.0.1", "port": 8000}
 
 
 def test_main_streamable_http_defaults(monkeypatch: pytest.MonkeyPatch) -> None:

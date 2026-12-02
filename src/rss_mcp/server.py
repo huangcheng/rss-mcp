@@ -69,6 +69,9 @@ _MAX_OPML_OUTLINES = 500
 # drips bytes just under the read timeout would otherwise hold a refresh slot
 # forever. Mirrors the Temporal driver's per-feed bound.
 _FETCH_TOTAL_SECONDS = 90.0
+# Hosts that only the local machine can reach; the SDK treats the same set as
+# safe for its DNS-rebinding protection.
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 # replay_days feeds timedelta arithmetic; a century is already "replay all".
 _MAX_REPLAY_DAYS = 36_500
 # List-style payloads carry a preview of the summary, not all of it: feeds that
@@ -559,8 +562,9 @@ def _remediation_hint(sub: Subscription) -> str | None:
         return None
     if sub.disabled:
         return (
-            "auto-disabled after repeated failures; fetch_feed(subscription_id) retries and "
-            "re-enables it, or remove_subscription to drop it"
+            "auto-disabled after repeated failures; update_subscription(disabled=False) "
+            "re-enables it (or remove_subscription to drop it); fetch_feed(subscription_id) "
+            "then refreshes it"
         )
     error = (sub.last_error or "").lower()
     # TLS first: OpenSSL messages embed line numbers that look like statuses.
@@ -782,7 +786,21 @@ async def _healthz(request: Request) -> JSONResponse:
             conn.close()
     except Exception:
         return JSONResponse({"status": "error"}, status_code=503)
-    return JSONResponse({"status": "ok", "version": __version__, "subscriptions": count})
+    payload: dict[str, Any] = {"status": "ok", "version": __version__}
+    # The library size is an operator fact: only the metrics credential sees it,
+    # an anonymous prober learns nothing beyond "up" and the version.
+    if _metrics_authorized(request, settings.metrics_token):
+        payload["subscriptions"] = count
+    return JSONResponse(payload)
+
+
+def _metrics_authorized(request: Request, expected: str | None) -> bool:
+    if not expected:
+        return False
+    scheme, _, presented = request.headers.get("authorization", "").partition(" ")
+    return scheme.lower() == "bearer" and bool(presented.strip()) and secrets.compare_digest(
+        presented.strip().encode(), expected.encode()
+    )
 
 
 async def _metrics_endpoint(request: Request) -> Response:
@@ -791,11 +809,7 @@ async def _metrics_endpoint(request: Request) -> Response:
     if not expected:
         # Opt-in surface: unset token means the route does not exist.
         return PlainTextResponse("not found\n", status_code=404)
-    header = request.headers.get("authorization", "")
-    scheme, _, presented = header.partition(" ")
-    if scheme.lower() != "bearer" or not secrets.compare_digest(
-        presented.strip().encode(), expected.encode()
-    ):
+    if not _metrics_authorized(request, expected):
         return PlainTextResponse(
             "unauthorized\n", status_code=401, headers={"WWW-Authenticate": "Bearer"}
         )
@@ -812,7 +826,14 @@ def build_http_app(
     path: str = "/mcp",
     host: str = "127.0.0.1",
 ) -> Any:
-    app = server.streamable_http_app(streamable_http_path=path, host=host)
+    app = server.streamable_http_app(
+        streamable_http_path=path,
+        host=host,
+        # A single-tenant server has no use for thousands of concurrent
+        # sessions; a small cap bounds listener and buffer accumulation.
+        max_sessions=256,
+        session_idle_timeout=900,
+    )
     app.state.settings = settings
     app.add_route("/healthz", _healthz, methods=["GET"])
     app.add_route("/metrics", _metrics_endpoint, methods=["GET"])
@@ -1174,14 +1195,16 @@ def create_server(settings: Settings | None = None) -> MCPServer:
 
     @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True))
     async def fetch_feed(subscription_id: int | None = None, *, ctx: Context) -> dict[str, Any]:
-        """Fetch one subscription, or every subscription concurrently when the id is omitted. Disabled feeds, feeds in failure backoff, feeds inside their fetch_interval or RSS ttl, and feeds in their RSS skipHours/skipDays window are skipped in bulk mode; fetching one by id re-enables it and bypasses the gates."""
+        """Fetch one subscription, or every subscription concurrently when the id is omitted. Disabled feeds, feeds in failure backoff, feeds inside their fetch_interval or RSS ttl, and feeds in their RSS skipHours/skipDays window are skipped in bulk mode; fetching one by id bypasses the interval and hint gates. A disabled feed is skipped with reason disabled in both modes: re-enable it explicitly with update_subscription(disabled=False)."""
         app = _app(ctx)
         if subscription_id is None:
             return await _refresh_all(app)
         sub = _visible_subscription(app, subscription_id)
         if sub.disabled:
-            app.store.update_subscription(subscription_id, disabled=False)
-            sub = app.store.get_subscription(subscription_id)
+            # Re-enabling is an explicit decision: a by-id fetch that silently
+            # re-enabled the feed (and reset its failure count) let a retried
+            # fetch undo an auto-disable without anyone asking.
+            return _summary([_skipped(sub, "disabled")])
         summary = _summary([await _refresh(app, sub)])
         if summary["upserted"] > 0:
             await _notify(app, _UNREAD_URI, _SUBSCRIPTIONS_URI)
@@ -1679,9 +1702,15 @@ def _run_digest(settings: Settings, args: Any) -> None:
             since = _normalize_iso_timestamp(args.since, param="since")
         except ToolError as exc:
             raise SystemExit(f"rss-mcp: {exc}") from None
+    # Migrations need a real transaction (see the lifespan): the autocommit
+    # serving connection below is opened only after init_db has run on its own.
+    migrations = connect_db(settings)
+    try:
+        init_db(migrations)
+    finally:
+        migrations.close()
     conn = connect_db(settings, autocommit=True)
     try:
-        init_db(conn)
         app = _App(settings=settings, store=Store(conn, withheld_tags=settings.blocked_tags))
         try:
             payload, _marked = asyncio.run(_assemble_digest(
@@ -1702,6 +1731,22 @@ def _run_digest(settings: Settings, args: Any) -> None:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
         sys.stdout.write(render_digest(payload))
+
+
+def _require_auth_for_public_bind(settings: Settings, host: str) -> None:
+    """Refuse to serve an unauthenticated MCP endpoint beyond loopback.
+
+    Every caller of this server holds full authority over the library, so an
+    open port on a non-loopback bind is a deployment mistake unless an
+    authenticating proxy fronts it; RSS_MCP_ALLOW_UNAUTH=1 says so explicitly.
+    """
+    if settings.tokens() or settings.allow_unauth or host in _LOOPBACK_HOSTS:
+        return
+    raise SystemExit(
+        f"rss-mcp: refusing to serve an unauthenticated MCP endpoint on {host}: set "
+        "RSS_MCP_AUTH_TOKEN, bind --host 127.0.0.1, or set RSS_MCP_ALLOW_UNAUTH=1 when an "
+        "authenticating proxy fronts this server"
+    )
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -1732,6 +1777,7 @@ def main(argv: list[str] | None = None) -> None:
     else:
         import uvicorn
 
+        _require_auth_for_public_bind(settings, args.host)
         app = build_http_app(server, settings, path=args.path, host=args.host)
         # log_config=None keeps uvicorn from installing its own handlers over
         # the JSON one; without the JSON format uvicorn keeps its defaults.

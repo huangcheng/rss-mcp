@@ -122,6 +122,11 @@ async def test_failures_back_off_then_auto_disable_and_manual_fetch_re_enables(t
         assert row2["status"] == "skipped"
         assert row2["reason"] == "disabled"
 
+        # A by-id fetch no longer re-enables behind the operator's back: it is
+        # skipped like the bulk path until update_subscription says otherwise.
+        skipped = await client.call_tool("fetch_feed", {"subscription_id": sub.id})
+        assert skipped.structured_content["results"][0]["reason"] == "disabled"
+        await client.call_tool("update_subscription", {"subscription_id": sub.id, "disabled": False})
         manual = await client.call_tool("fetch_feed", {"subscription_id": sub.id})
         assert manual.structured_content["results"][0]["status"] == "error"
 
@@ -394,7 +399,9 @@ async def _http_app_endpoint(settings: Settings) -> AsyncIterator[str]:
 
 @pytest.mark.asyncio
 async def test_healthz_reports_ok_without_auth(tmp_path):
-    settings = _settings(tmp_path, auth_token="sekrit")
+    from rss_mcp import __version__
+
+    settings = _settings(tmp_path, auth_token="sekrit", metrics_token="metrics-secret")
     conn, store = _open_store(settings)
     store.add_subscription("https://example.com/health.xml")
     conn.close()
@@ -402,11 +409,16 @@ async def test_healthz_reports_ok_without_auth(tmp_path):
     async with _http_app_endpoint(settings) as base:
         async with httpx.AsyncClient() as http:
             response = await http.get(f"{base}/healthz")
+            detailed = await http.get(
+                f"{base}/healthz", headers={"Authorization": "Bearer metrics-secret"}
+            )
 
     assert response.status_code == 200
     payload = response.json()
     assert payload["status"] == "ok"
-    assert payload["subscriptions"] == 1
+    # Library size is an operator fact: an anonymous prober only learns "up".
+    assert "subscriptions" not in payload
+    assert detailed.json() == {"status": "ok", "version": __version__, "subscriptions": 1}
 
 
 @pytest.mark.asyncio

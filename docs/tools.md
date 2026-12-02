@@ -19,7 +19,7 @@ Conventions: `*` marks a required parameter. All timestamps accept ISO 8601, are
 - `muted` feeds still fetch, are hidden from aggregate views (`get_digest`, `list_entries` without `subscription_id`), and remain visible when queried by `subscription_id`.
 - `fetch_interval` is the per-feed minimum seconds between fetches (`0` or unset defers to RSS `ttl` or the global cadence; max `2147483647`).
 - `failing_only=true` returns feeds with a non-empty `last_error` or auto-disabled status, along with a `remediation` hint (checks TLS first, then 401/403, 404/410, and falls back to transient errors).
-- `disabled` feeds are skipped by every automated refresh (both Temporal and the in-process loop). Calling `fetch_feed(subscription_id=…)` by id fetches and re-enables the feed — this is the intentional recovery path.
+- `disabled` feeds are skipped by every automated refresh (both Temporal and the in-process loop) and by a by-id `fetch_feed` alike. Re-enabling is an explicit decision: `update_subscription(disabled=False)` resets the failure count, then `fetch_feed(subscription_id=…)` refreshes it.
 
 The `rss://subscriptions` resource returns the same payload as `list_subscriptions`; any subscription change emits `notifications/resources/updated`.
 
@@ -30,7 +30,7 @@ The `rss://subscriptions` resource returns the same payload as `list_subscriptio
 | `fetch_feed` | `subscription_id` |
 | `server_status` | — |
 
-- `fetch_feed()` without an id fetches every eligible feed (subject to `disabled`, failure backoff, `fetch_interval`, `ttl`, and `skipHours`/`skipDays`, reporting `skipped` counts and a per-feed `reason`). Passing `subscription_id` fetches only that feed, re-enables it if disabled, and bypasses interval gates.
+- `fetch_feed()` without an id fetches every eligible feed (subject to `disabled`, failure backoff, `fetch_interval`, `ttl`, and `skipHours`/`skipDays`, reporting `skipped` counts and a per-feed `reason`). Passing `subscription_id` fetches only that feed and bypasses the interval and hint gates; a disabled feed is skipped with `reason: disabled` (see above).
 - `server_status()` returns `database` (engine and counts), `feeds` (`ok` / `failing` / `disabled` / `muted` / `never_fetched` / `empty`), `fetching`, `retention` (including the last prune run and cumulative removals), `reading` (`pending` / `delivered_24h` / `by_tag`), `failing_feeds`, and `warnings`. **An empty `warnings` list means there are no known issues.**
 
 ## Reading

@@ -180,6 +180,26 @@ async def test_fetch_article_text_returns_none_for_binary_without_content_type(m
 
 
 @pytest.mark.asyncio
+async def test_fetch_article_text_gives_up_when_extraction_overruns(monkeypatch):
+    """lxml has no parse deadline; the caller must not wait on a hostile document."""
+    import time
+
+    _install(
+        monkeypatch,
+        lambda request: httpx.Response(200, content=ARTICLE.encode(), headers={"content-type": "text/html"}),
+    )
+
+    def slow_extract(body: bytes, url: str) -> str:
+        time.sleep(0.5)
+        return "too late"
+
+    monkeypatch.setattr(readability_fetch, "_extract_sync", slow_extract)
+    monkeypatch.setattr(readability_fetch, "_EXTRACT_SECONDS", 0.05)
+    article = await fetch_article_text("https://example.com/article", user_agent="rss-mcp-test")
+    assert article is None
+
+
+@pytest.mark.asyncio
 async def test_fetch_article_text_returns_none_when_body_exceeds_cap(monkeypatch):
     # Still extracts the article when the body is over the cap.
     monkeypatch.setattr(readability_fetch, "MAX_ARTICLE_BYTES", 16)

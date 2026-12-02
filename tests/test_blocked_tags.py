@@ -225,3 +225,31 @@ async def test_batch_holds_skip_entries_later_blocked(make_settings):
     async with Client(server_module.create_server(make_settings())) as client:
         reviewed = (await client.call_tool("list_entries", {"held_only": True})).structured_content
         assert _hosts(reviewed["entries"]) == {"safe.example"}
+
+
+@pytest.mark.asyncio
+async def test_object_shaped_tags_withhold_on_every_engine(make_settings):
+    """A backup written before import validation may hold a JSON object in the
+    tags column; both the Python view and each engine's SQL must read its keys
+    as tags and keep withholding, instead of failing the query."""
+    from rss_mcp.db import connect_db, init_db
+
+    # Seed while nothing is blocked (add_subscription refuses blocked feeds),
+    # then corrupt the tags column behind the store's back like an old backup.
+    ids, settings = await _seed_then_block(make_settings)
+    conn = connect_db(settings)
+    init_db(conn)
+    conn.execute(
+        "UPDATE subscriptions SET tags = ? WHERE id = ?", ('{"sensitive": 1}', ids["news.example"])
+    )
+    conn.commit()
+    conn.close()
+    async with Client(server_module.create_server(settings)) as client:
+        listed = (await client.call_tool("list_entries")).structured_content["entries"]
+        assert _hosts(listed) == {"safe.example"}
+        found = (
+            await client.call_tool("search_entries", {"query": "Story"})
+        ).structured_content["entries"]
+        assert _hosts(found) == {"safe.example"}
+        visible = (await client.call_tool("list_subscriptions")).structured_content["subscriptions"]
+        assert ids["news.example"] not in {sub["id"] for sub in visible}
