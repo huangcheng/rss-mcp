@@ -22,6 +22,7 @@ import anyio
 from lxml import html as lxml_html
 from mcp.server import MCPServer
 from opentelemetry import trace as otel_trace
+from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import Context
@@ -353,6 +354,11 @@ async def _record_refresh(app: _App, sub: Subscription, result) -> dict[str, Any
         include_keywords=sub.include_keywords,
         exclude_keywords=sub.exclude_keywords,
     )
+    if sub.mark_existing_read and not sub.last_fetched_at:
+        # A feed added with mark_existing_read starts at zero: whatever
+        # backlog its first fetch brought is read, then the flag clears.
+        app.store.mark_subscription_entries_read(sub.id)
+        app.store.clear_mark_existing_read(sub.id)
     app.store.update_fetch_meta(
         sub.id,
         etag=result.etag,
@@ -361,10 +367,15 @@ async def _record_refresh(app: _App, sub: Subscription, result) -> dict[str, Any
         last_error=None,
         item_count=len(result.entries),
     )
-    if (result.ttl, result.skip_hours, result.skip_days) != (sub.ttl, sub.skip_hours, sub.skip_days):
+    ttl = result.ttl
+    if ttl is not None and app.settings.max_ttl_minutes > 0:
+        # A feed's own ttl is a hint, not a veto: cap how long it can ask us
+        # to stay away.
+        ttl = min(ttl, app.settings.max_ttl_minutes)
+    if (ttl, result.skip_hours, result.skip_days) != (sub.ttl, sub.skip_hours, sub.skip_days):
         app.store.update_feed_hints(
             sub.id,
-            ttl=result.ttl,
+            ttl=ttl,
             skip_hours=result.skip_hours,
             skip_days=result.skip_days,
         )
@@ -593,10 +604,16 @@ def _encode_utf8(value: str) -> bytes | None:
 
 
 class _StaticTokenVerifier:
-    """Accepts any of the configured shared bearer tokens."""
+    """Accepts any of the configured shared bearer tokens.
 
-    def __init__(self, tokens: list[str]) -> None:
+    A token may carry a tool allowlist (RSS_MCP_TOKEN_TOOLS, keyed by the
+    token's fingerprint); its scopes hold the allowed tool names, and an empty
+    scope list means full authority.
+    """
+
+    def __init__(self, tokens: list[str], token_tools: dict[str, tuple[str, ...]] | None = None) -> None:
         self._tokens = tokens
+        self._token_tools = token_tools or {}
 
     async def verify_token(self, token: str) -> AccessToken | None:
         presented = _encode_utf8(token)
@@ -606,8 +623,46 @@ class _StaticTokenVerifier:
             known_bytes = _encode_utf8(known)
             if known_bytes is not None and secrets.compare_digest(presented, known_bytes):
                 fingerprint = hashlib.sha256(presented).hexdigest()[:12]
-                return AccessToken(token=token, client_id=f"rss-mcp-{fingerprint}", scopes=[])
+                return AccessToken(
+                    token=token,
+                    client_id=f"rss-mcp-{fingerprint}",
+                    scopes=list(self._token_tools.get(fingerprint, ())),
+                )
         return None
+
+
+def _scope_tools(server: Any) -> None:
+    """Enforce per-token tool allowlists at the dispatcher.
+
+    The access token arrives through the SDK's auth contextvar; stdio (no
+    token) and tokens without an allowlist keep full authority.
+    """
+
+    def allowed_tools() -> list[str] | None:
+        token = get_access_token()
+        scopes = list(token.scopes) if token is not None else []
+        return scopes or None
+
+    call_tool = server.call_tool
+    list_tools = server.list_tools
+
+    async def scoped_call_tool(
+        name: str, arguments: dict[str, Any], context: Any = None
+    ) -> Any:
+        allowed = allowed_tools()
+        if allowed is not None and name not in allowed:
+            raise ToolError(f"tool not permitted for this token: {name}")
+        return await call_tool(name, arguments, context)
+
+    async def scoped_list_tools() -> list[Any]:
+        tools = await list_tools()
+        allowed = allowed_tools()
+        if allowed is None:
+            return tools
+        return [tool for tool in tools if tool.name in allowed]
+
+    server.call_tool = scoped_call_tool
+    server.list_tools = scoped_list_tools
 
 
 class _RequestLogContext:
@@ -988,7 +1043,7 @@ def create_server(settings: Settings | None = None) -> MCPServer:
         # protected-resource metadata that no authorization server backs.
         auth = {
             "auth": AuthSettings(issuer_url="http://localhost/", resource_server_url=None),
-            "token_verifier": _StaticTokenVerifier(tokens),
+            "token_verifier": _StaticTokenVerifier(tokens, resolved.token_tools),
         }
     # Serving subscriptions/listen lets hosts wait for
     # notifications/resources/updated instead of polling; the bus is also the
@@ -1085,9 +1140,10 @@ def create_server(settings: Settings | None = None) -> MCPServer:
         include_keywords: list[str] | None = None,
         exclude_keywords: list[str] | None = None,
         fetch_interval: int | None = None,
+        mark_existing_read: bool = False,
         *, ctx: Context,
     ) -> dict[str, Any]:
-        """Add a feed by URL. Repeating a URL returns the existing subscription. Optional per-feed user_agent/headers override the defaults. include_keywords/exclude_keywords hide entries whose title or summary does not match (or does match, case-insensitive substring); muted keeps the feed fetched but hides it from aggregate views. fetch_interval (seconds, max 2147483647) sets a per-feed minimum between refreshes; when unset or 0 the feed's RSS ttl applies, else the global cadence."""
+        """Add a feed by URL. Repeating a URL returns the existing subscription. Optional per-feed user_agent/headers override the defaults. include_keywords/exclude_keywords hide entries whose title or summary does not match (or does match, case-insensitive substring); muted keeps the feed fetched but hides it from aggregate views. fetch_interval (seconds, max 2147483647) sets a per-feed minimum between refreshes; when unset or 0 the feed's RSS ttl applies, else the global cadence. mark_existing_read=true starts the feed at zero: its first successful fetch marks the backlog it brought read."""
         app = _app(ctx)
         _validate_fetch_interval(fetch_interval)
         try:
@@ -1101,6 +1157,7 @@ def create_server(settings: Settings | None = None) -> MCPServer:
                 include_keywords=include_keywords,
                 exclude_keywords=exclude_keywords,
                 fetch_interval=fetch_interval,
+                mark_existing_read=mark_existing_read,
             )
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
@@ -1415,8 +1472,10 @@ def create_server(settings: Settings | None = None) -> MCPServer:
         return {"updated": updated}
 
     @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False))
-    async def import_opml(opml: str, *, ctx: Context) -> dict[str, Any]:
-        """Add each OPML feed, preserving folder names as tags. Existing URLs are skipped."""
+    async def import_opml(
+        opml: str, mark_existing_read: bool = False, *, ctx: Context
+    ) -> dict[str, Any]:
+        """Add each OPML feed, preserving folder names as tags. Existing URLs are skipped. mark_existing_read=true starts each new feed at zero (its first fetch marks the backlog read)."""
         try:
             feeds = parse_opml(opml)
         except ParseError as exc:
@@ -1429,7 +1488,9 @@ def create_server(settings: Settings | None = None) -> MCPServer:
         skipped = 0
         for url, title, tags in feeds:
             try:
-                sub = app.store.add_subscription(url, title=title, tags=tags or None)
+                sub = app.store.add_subscription(
+                    url, title=title, tags=tags or None, mark_existing_read=mark_existing_read
+                )
             except ValueError:
                 skipped += 1
                 continue
@@ -1463,6 +1524,7 @@ def create_server(settings: Settings | None = None) -> MCPServer:
         candidates = await discover_feeds(url, user_agent=app.settings.user_agent)
         return {"candidates": candidates}
 
+    _scope_tools(server)
     return server
 
 

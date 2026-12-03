@@ -78,6 +78,7 @@ _PG_MIGRATIONS = (
     "ALTER TABLE entries ADD COLUMN IF NOT EXISTS canonical_url TEXT",
     "ALTER TABLE entries ADD COLUMN IF NOT EXISTS duplicate_of INTEGER REFERENCES entries(id) ON DELETE SET NULL",
     "ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS muted INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS mark_existing_read INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS include_keywords TEXT",
     "ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS exclude_keywords TEXT",
     "ALTER TABLE entries ADD COLUMN IF NOT EXISTS filtered INTEGER NOT NULL DEFAULT 0",
@@ -194,6 +195,9 @@ class SqliteDialect:
             f"EXISTS (SELECT 1 FROM json_each({alias}.tags)"
             f" WHERE CASE WHEN json_type({alias}.tags) = 'object' THEN key ELSE value END = ?)"
         )
+
+    def earliest(self, a: str, b: str) -> str:
+        return f"min({a}, {b})"
 
     def search_sql(
         self,
@@ -415,6 +419,9 @@ class PostgresDialect:
             f" WHEN 'string' THEN jsonb_build_array({alias}.tags::jsonb #>> '{{}}')"
             " ELSE '[]'::jsonb END) AS t(value) WHERE t.value = ?)"
         )
+
+    def earliest(self, a: str, b: str) -> str:
+        return f"LEAST({a}, {b})"
 
     def search_sql(
         self,

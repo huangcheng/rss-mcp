@@ -130,4 +130,6 @@ rss-mcp import-db --in -       # stdin; --replace
 | `RSS_MCP_METRICS_TOKEN` | unset | Bearer token for `/metrics`; when unset, `/metrics` returns 404 |
 | `RSS_MCP_BLOCKED_TAGS` | unset | Comma-separated tags whose feeds are never fetched, listed, edited, or read by any caller (no tool argument lifts it). Blocked feeds look absent; stored entries remain in the database but are hidden |
 | `RSS_MCP_ALLOW_UNAUTH` | unset | `1` allows streamable-HTTP without a bearer token on a non-loopback bind; otherwise that combination is refused at startup (for deployments behind an authenticating proxy) |
+| `RSS_MCP_TOKEN_TOOLS` | unset | Per-token tool allowlists keyed by the token fingerprint (`<sha256[:12]>=list_subscriptions,fetch_feed`), e.g. to keep the Temporal worker from holding full authority. `tools/list` is filtered too |
+| `RSS_MCP_MAX_TTL_MINUTES` | `10080` | Ceiling on the refresh interval a feed may request through its RSS `ttl` hint; `0` disables the clamp |
 | `RSS_MCP_LOG_FORMAT` | unset | Set to `json` for JSON Lines logs on stderr |

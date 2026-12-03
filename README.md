@@ -166,6 +166,8 @@ The container binds `0.0.0.0` internally (required for port mapping), so set `RS
 | `RSS_MCP_RETENTION_DAYS` | unset (keep entries forever) |
 | `RSS_MCP_BLOCKED_TAGS` | unset; comma-separated tags whose feeds are never fetched, listed, edited or read by any caller (no argument lifts it). Blocked feeds look absent. Stored entries stay in the database but are hidden |
 | `RSS_MCP_ALLOW_UNAUTH` | unset; set `1` to serve streamable-HTTP **without** a bearer token on a non-loopback bind. Without it the server refuses that combination at startup — use it only behind an authenticating proxy |
+| `RSS_MCP_TOKEN_TOOLS` | unset (every bearer has full authority); per-token tool allowlists keyed by the token's 12-character fingerprint, e.g. `<sha256(token)[:12]>=list_subscriptions,fetch_feed`. `tools/list` and `tools/call` are both limited; compute the fingerprint with `printf %s "$TOKEN" \| sha256sum \| cut -c1-12` |
+| `RSS_MCP_MAX_TTL_MINUTES` | `10080` (7 days); ceiling on the refresh interval a feed may request via its own `ttl` hint. `0` disables the clamp |
 | `RSS_MCP_LOG_FORMAT` | unset (human-readable logs); `json` writes one JSON object per line to stderr, with `trace_id`/`span_id` when OTel is on and `mcp_method`/`mcp_name` for HTTP requests |
 | `RSS_MCP_METRICS_TOKEN` | unset (`/metrics` disabled; set it to enable a bearer-protected scrape endpoint) |
 | `RSS_MCP_RATE_LIMIT_PER_MINUTE` | `120` (`0` disables; HTTP only) |
@@ -186,7 +188,7 @@ Both engines implement the same behavior: subscriptions, entries, read/star stat
 
 ## Tools
 
-- `add_subscription` — Add a feed by URL with optional tags, per-feed `user_agent`/`headers`, keyword filters, `muted`, and `fetch_interval` (minimum seconds between refreshes). Repeating a URL returns the existing subscription.
+- `add_subscription` — Add a feed by URL with optional tags, per-feed `user_agent`/`headers`, keyword filters, `muted`, and `fetch_interval` (minimum seconds between refreshes). Repeating a URL returns the existing subscription. `mark_existing_read=true` starts the feed at zero: its first successful fetch marks the backlog it brought read.
 - `update_subscription` — Edit title/tags/user_agent/headers/disabled/muted/filters/fetch_interval/url. `url` moves the subscription to a new feed address, keeping entries and read state but resetting ETag/Last-Modified, RSS hints and failure state (rejected if already subscribed). Omitted fields are unchanged; empty string/dict/list clears; `disabled=false` re-enables and resets failures; keyword rule changes re-apply to cached entries; `fetch_interval` (seconds) sets a per-feed minimum between refreshes, `0` clears it.
 - `remove_subscription` — Delete a subscription and its cached entries.
 - `list_subscriptions` — List subscriptions with unread counts and fetch health, optionally filtered by `tag`. `failing_only=true` returns errored/auto-disabled feeds, each with a `remediation` hint (retry, set a browser `user_agent`, or remove + re-add).

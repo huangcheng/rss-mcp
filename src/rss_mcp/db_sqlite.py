@@ -97,6 +97,11 @@ END;
 MIGRATIONS = (
     (
         "subscriptions",
+        "mark_existing_read",
+        "ALTER TABLE subscriptions ADD COLUMN mark_existing_read INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "subscriptions",
         "last_item_count",
         # Nullable on purpose: NULL means "no parsed fetch recorded yet",
         # which is different from a fetch that accepted zero items.

@@ -63,6 +63,7 @@ SELECT
     s.skip_hours,
     s.skip_days,
     s.last_item_count,
+    s.mark_existing_read,
     (
         SELECT COUNT(*)
         FROM entries AS e
@@ -259,6 +260,7 @@ def _subscription_from_row(row: Any) -> Subscription:
         skip_hours=json.loads(row["skip_hours"]) if row["skip_hours"] else [],
         skip_days=_tags_from_column(row["skip_days"]),
         last_item_count=row["last_item_count"],
+        mark_existing_read=bool(row["mark_existing_read"]),
     )
 
 
@@ -532,6 +534,9 @@ class Store:
                    (SELECT COUNT(*) FROM entry_state AS es
                     JOIN entries AS e ON e.id = es.entry_id
                     WHERE es.starred = 1{entry_hidden}) AS entries_starred,
+                   (SELECT COUNT(*) FROM entry_state AS es
+                    JOIN entries AS e ON e.id = es.entry_id
+                    WHERE es.read_at IS NOT NULL{entry_hidden}) AS entries_read,
                    (SELECT COUNT(*)
                       FROM entries AS e
                       LEFT JOIN entry_state AS es ON es.entry_id = e.id
@@ -543,7 +548,7 @@ class Store:
                                         WHERE ms.id = e.subscription_id AND ms.muted = 1)
                        {entry_hidden})
                        AS entries_unread""",
-            params * 7,
+            params * 8,
         ).fetchone()
         return {key: int(row[key]) for key in row.keys()}
 
@@ -597,6 +602,7 @@ class Store:
         include_keywords: list[str] | None = None,
         exclude_keywords: list[str] | None = None,
         fetch_interval: int | None = None,
+        mark_existing_read: bool = False,
     ) -> Subscription:
         normalized = validate_http_url(url, allow_private=True)
         title = _strip_nul(title)
@@ -605,8 +611,9 @@ class Store:
         self._conn.execute(
             f"""INSERT {self._dialect.insert_ignore} INTO subscriptions
                    (url, title, tags, created_at, user_agent, headers,
-                    muted, include_keywords, exclude_keywords, fetch_interval)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?){self._dialect.conflict_nothing}""",
+                    muted, include_keywords, exclude_keywords, fetch_interval,
+                    mark_existing_read)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?){self._dialect.conflict_nothing}""",
             (
                 normalized,
                 title,
@@ -618,6 +625,7 @@ class Store:
                 json.dumps(_clean_keywords(include_keywords)),
                 json.dumps(_clean_keywords(exclude_keywords)),
                 _clean_interval(fetch_interval),
+                int(mark_existing_read),
             ),
         )
         self._conn.commit()
@@ -859,6 +867,8 @@ class Store:
             except ValueError:
                 pass
         window = timedelta(days=_DEDUP_WINDOW_DAYS)
+        # A feed's own date is only trusted up to the moment we fetched it.
+        anchor_dt = min(anchor_dt, datetime.now(timezone.utc))
         lo = (anchor_dt - window).strftime("%Y-%m-%dT%H:%M:%SZ")
         hi = (anchor_dt + window).strftime("%Y-%m-%dT%H:%M:%SZ")
         # The keeper must be one readers can see: not in a muted or blocked feed.
@@ -873,7 +883,7 @@ class Store:
                  AND e.filtered = 0
                  AND e.held = 0
                  AND s.muted = 0{visible_sql}
-                 AND COALESCE(e.published_at, e.fetched_at) BETWEEN ? AND ?
+                 AND {self._entry_time()} BETWEEN ? AND ?
                ORDER BY e.id LIMIT 1""",
             (key, subscription_id, *blocked_params, lo, hi),
         ).fetchone()
@@ -1323,10 +1333,42 @@ class Store:
         self._conn.commit()
         return changed
 
+    def _entry_time(self, alias: str = "") -> str:
+        """The moment an entry belongs to, for retention and dedup windows.
+
+        `published_at` is feed-controlled: a far-future date would otherwise
+        make entries immortal and step outside the dedup window."""
+        prefix = f"{alias}." if alias else ""
+        return (
+            f"COALESCE({self._dialect.earliest(f'{prefix}published_at', f'{prefix}fetched_at')},"
+            f" {prefix}fetched_at)"
+        )
+
+    def mark_subscription_entries_read(self, subscription_id: int, when: str | None = None) -> int:
+        """Mark every visible entry of one feed read (the catch-up baseline)."""
+        stamp = when or _utc_now()
+        self.begin_batch()
+        cursor = self._conn.execute(
+            """INSERT INTO entry_state (entry_id, read_at)
+               SELECT e.id, ? FROM entries AS e
+               WHERE e.subscription_id = ? AND e.duplicate_of IS NULL
+               ON CONFLICT(entry_id) DO UPDATE
+                   SET read_at = COALESCE(entry_state.read_at, excluded.read_at)""",
+            (stamp, subscription_id),
+        )
+        self._conn.commit()
+        return cursor.rowcount
+
+    def clear_mark_existing_read(self, subscription_id: int) -> None:
+        self._conn.execute(
+            "UPDATE subscriptions SET mark_existing_read = 0 WHERE id = ?", (subscription_id,)
+        )
+        self._conn.commit()
+
     def prune_entries(self, cutoff_iso: str) -> int:
         cursor = self._conn.execute(
-            """DELETE FROM entries
-               WHERE COALESCE(published_at, fetched_at) < ?
+            f"""DELETE FROM entries
+               WHERE {self._entry_time()} < ?
                  AND id NOT IN (SELECT entry_id FROM entry_state WHERE starred = 1)""",
             (cutoff_iso,),
         )

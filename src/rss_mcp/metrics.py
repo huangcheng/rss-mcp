@@ -90,6 +90,7 @@ def render_metrics(
     for state, key in (
         ("total", "entries"),
         ("unread", "unread"),
+        ("read", "read"),
         ("starred", "starred"),
         ("filtered", "filtered"),
         ("held", "held"),

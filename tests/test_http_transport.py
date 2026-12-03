@@ -225,6 +225,69 @@ async def test_modern_era_serves_tools_per_request_without_session(
 
 
 @pytest.mark.asyncio
+async def test_a_token_can_be_limited_to_a_tool_allowlist(server_settings: Settings) -> None:
+    """RSS_MCP_TOKEN_TOOLS keys an allowlist by the token's fingerprint; a
+    call outside it is refused and tools/list only advertises its own tools."""
+    import hashlib
+    from dataclasses import replace
+
+    worker, full = "worker-token", "full-token"
+    fingerprint = hashlib.sha256(worker.encode()).hexdigest()[:12]
+    settings = replace(
+        server_settings,
+        auth_tokens=(full, worker),
+        token_tools={fingerprint: ("list_subscriptions", "fetch_feed")},
+    )
+
+    def call(tool: str, arguments: dict, token: str) -> dict:
+        return {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments, "_meta": _MODERN_META},
+        }
+
+    async with _http_endpoint(settings) as url:
+        async with httpx.AsyncClient() as http:
+            worker_headers = {**_modern_headers("tools/list"), "Authorization": f"Bearer {worker}"}
+            listed = await http.post(
+                url,
+                headers=worker_headers,
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"_meta": _MODERN_META}},
+            )
+            refused = await http.post(
+                url,
+                headers={
+                    **_modern_headers("tools/call", "add_subscription"),
+                    "Authorization": f"Bearer {worker}",
+                },
+                json=call("add_subscription", {"url": "https://example.com/x.xml"}, worker),
+            )
+            allowed = await http.post(
+                url,
+                headers={
+                    **_modern_headers("tools/call", "list_subscriptions"),
+                    "Authorization": f"Bearer {worker}",
+                },
+                json=call("list_subscriptions", {}, worker),
+            )
+            full_mode = await http.post(
+                url,
+                headers={**_modern_headers("tools/list"), "Authorization": f"Bearer {full}"},
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"_meta": _MODERN_META}},
+            )
+
+    assert [tool["name"] for tool in listed.json()["result"]["tools"]] == [
+        "list_subscriptions",
+        "fetch_feed",
+    ]
+    assert refused.json()["result"]["isError"] is True
+    assert "tool not permitted" in refused.json()["result"]["content"][0]["text"]
+    assert allowed.json()["result"]["isError"] is False
+    assert [tool["name"] for tool in full_mode.json()["result"]["tools"]] == TOOL_NAMES
+
+
+@pytest.mark.asyncio
 async def test_modern_era_rejects_mismatched_headers_and_unsupported_version(
     server_settings: Settings,
 ) -> None:

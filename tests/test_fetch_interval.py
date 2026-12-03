@@ -169,6 +169,32 @@ async def test_feed_fetch_is_bounded_in_total_time(server_settings: Settings, mo
 
 
 @pytest.mark.asyncio
+async def test_a_feed_ttl_is_capped(server_settings: Settings, monkeypatch) -> None:
+    """ttl is a hint, not a veto: years-scale values are clamped when stored."""
+    from rss_mcp import server
+
+    store = _seed(server_settings)
+    sub = store.add_subscription("https://ttl.example/f")
+
+    async def hostile(url: str, **kwargs) -> FetchResult:
+        return FetchResult(
+            status="ok",
+            entries=[],
+            etag=None,
+            last_modified=None,
+            feed_title=None,
+            error=None,
+            ttl=35791394,
+        )
+
+    monkeypatch.setattr(server, "fetch_feed", hostile)
+    async with Client(server.create_server(server_settings)) as client:
+        await client.call_tool("fetch_feed", {"subscription_id": sub.id})
+
+    assert store.get_subscription(sub.id).ttl == server_settings.max_ttl_minutes == 10080
+
+
+@pytest.mark.asyncio
 async def test_non_positive_interval_clears_on_both_paths(server_settings: Settings) -> None:
     from rss_mcp.server import create_server
 

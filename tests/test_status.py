@@ -285,3 +285,40 @@ def test_status_tolerates_an_unreadable_prune_record(tmp_path):
 
     assert any("never recorded a run" in warning for warning in payload["warnings"])
     assert recorded["total_removed"] == 2
+
+
+def test_stale_feeds_and_top_unread_are_surfaced(tmp_path):
+    """A feed vetoed by its own ttl/skip hints, and where the queue is deep."""
+    settings = _settings(tmp_path)
+    conn, store = _open(settings)
+    stale = store.add_subscription("https://stale.example/feed", title="Stale")
+    busy = store.add_subscription("https://busy.example/feed", title="Busy")
+    store.update_fetch_meta(
+        stale.id,
+        etag=None,
+        last_modified=None,
+        last_fetched_at=_stamp(timedelta(days=-9)),
+        last_error=None,
+        item_count=1,
+    )
+    store.upsert_entries(
+        busy.id,
+        [
+            EntryInput(guid="a", url="https://busy.example/1", title="A"),
+            EntryInput(guid="b", url="https://busy.example/2", title="B"),
+        ],
+    )
+    payload = status_payload(settings, store)
+    conn.close()
+
+    assert payload["feeds"]["stale"] == 1
+    assert payload["stale_feeds"][0]["subscription_id"] == stale.id
+    assert any("not fetched in" in warning for warning in payload["warnings"])
+    assert payload["reading"]["top_unread"][0] == {
+        "subscription_id": busy.id,
+        "title": "Busy",
+        "host": "busy.example",
+        "unread": 2,
+        "failing": False,
+    }
+    assert payload["database"]["read"] == 0

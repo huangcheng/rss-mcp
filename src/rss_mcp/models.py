@@ -27,6 +27,9 @@ class Subscription:
     skip_hours: list[int] = field(default_factory=list)
     skip_days: list[str] = field(default_factory=list)
     last_item_count: int | None = None
+    # A new feed can start at zero: its first successful fetch marks the
+    # backlog it brought with it read, then clears this.
+    mark_existing_read: bool = False
 
 
 @dataclass

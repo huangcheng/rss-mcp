@@ -8,7 +8,7 @@ Conventions: `*` marks a required parameter. All timestamps accept ISO 8601, are
 
 | Tool | Parameters |
 |---|---|
-| `add_subscription` * | `url*`, `title`, `tags`, `user_agent`, `headers`, `muted`, `include_keywords`, `exclude_keywords`, `fetch_interval` |
+| `add_subscription` * | `url*`, `title`, `tags`, `user_agent`, `headers`, `muted`, `include_keywords`, `exclude_keywords`, `fetch_interval`, `mark_existing_read` |
 | `update_subscription` * | `subscription_id*`, `title`, `tags`, `user_agent`, `headers`, `disabled`, `muted`, `include_keywords`, `exclude_keywords`, `fetch_interval`, `url` |
 | `remove_subscription` * | `subscription_id*` |
 | `list_subscriptions` | `tag`, `failing_only` |
@@ -31,7 +31,7 @@ The `rss://subscriptions` resource returns the same payload as `list_subscriptio
 | `server_status` | — |
 
 - `fetch_feed()` without an id fetches every eligible feed (subject to `disabled`, failure backoff, `fetch_interval`, `ttl`, and `skipHours`/`skipDays`, reporting `skipped` counts and a per-feed `reason`). Passing `subscription_id` fetches only that feed and bypasses the interval and hint gates; a disabled feed is skipped with `reason: disabled` (see above).
-- `server_status()` returns `database` (engine and counts), `feeds` (`ok` / `failing` / `disabled` / `muted` / `never_fetched` / `empty`), `fetching`, `retention` (including the last prune run and cumulative removals), `reading` (`pending` / `delivered_24h` / `by_tag`), `failing_feeds`, and `warnings`. **An empty `warnings` list means there are no known issues.**
+- `server_status()` returns `database` (engine and counts, including `read`), `feeds` (`ok` / `failing` / `disabled` / `muted` / `never_fetched` / `stale` / `empty`), `fetching`, `retention` (including the last prune run and cumulative removals), `reading` (`pending` / `delivered_24h` / `by_tag` / `top_unread` — the ten feeds with the deepest queues), `failing_feeds`, `stale_feeds`, and `warnings`. **An empty `warnings` list means there are no known issues.**
 
 ## Reading
 
@@ -74,10 +74,10 @@ Some downstream model providers (such as DashScope's input moderation) reject an
 
 | Tool | Parameters |
 |---|---|
-| `import_opml` * | `opml*` |
+| `import_opml` * | `opml*`, `mark_existing_read` |
 | `export_opml` | — |
 
-- `import_opml` turns OPML folder names into tags and skips URLs that are already subscribed; at most 500 outlines per call.
+- `import_opml` turns OPML folder names into tags and skips URLs that are already subscribed; at most 500 outlines per call. `mark_existing_read=true` starts each new feed at zero: its first successful fetch marks the backlog it brought read (the same option on `add_subscription`).
 - `export_opml` writes standard OPML ready for other feed readers. Like every other reader it withholds feeds carrying a blocked tag.
 - For full database portability (including read/starred state, delivery history, and duplicate links), use the CLI `rss-mcp export-db` and `rss-mcp import-db` — see [deployment.md](./deployment.md#backup-and-restore).
 

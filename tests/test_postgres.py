@@ -8,7 +8,7 @@ neither is available or psycopg is not installed.
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -101,6 +101,22 @@ def test_upsert_and_search_with_snippet(pg_store):
 
     assert pg_store.search_entries("nonexistentword") == []
     assert pg_store.search_entries("   ") == []
+
+
+def test_future_dated_entries_prune_on_postgres(pg_store):
+    """LEAST(), not COALESCE(): a 2076 pubDate acts as if fetched now — a
+    30-day cutoff spares it, a later one removes it (it is not immortal)."""
+    sub = pg_store.add_subscription("https://example.com/future.xml")
+    pg_store.upsert_entries(
+        sub.id,
+        [EntryInput(guid="future", title="Future", published_at="2076-01-01T00:00:00Z")],
+    )
+    now = datetime.now(timezone.utc)
+    old = (now - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ahead = (now + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert pg_store.prune_entries(old) == 0
+    assert pg_store.prune_entries(ahead) == 1
+    assert pg_store.list_entries(limit=10) == []
 
 
 def test_mark_prune_and_cascade(pg_store):

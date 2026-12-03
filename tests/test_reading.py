@@ -213,6 +213,60 @@ def test_metrics_expose_reading_gauges(tmp_path):
     assert samples['rss_mcp_tag_pending{tag="tech"}'] == 2
 
 
+def _baseline_fetch(monkeypatch) -> None:
+    from rss_mcp import server
+
+    async def fake_fetch(url: str, **kwargs):
+        return server.FetchResult(
+            status="ok",
+            entries=[
+                EntryInput(guid=f"g{i}", url=f"https://x.example/{i}", title=f"t{i}")
+                for i in range(3)
+            ],
+            etag=None,
+            last_modified=None,
+            feed_title="Baseline",
+            error=None,
+        )
+
+    monkeypatch.setattr(server, "fetch_feed", fake_fetch)
+
+
+@pytest.mark.asyncio
+async def test_mark_existing_read_starts_a_feed_at_zero(tmp_path, monkeypatch):
+    _baseline_fetch(monkeypatch)
+    settings = _settings(tmp_path)
+    async with Client(server_module.create_server(settings)) as client:
+        sub = (
+            await client.call_tool(
+                "add_subscription",
+                {"url": "https://new.example/feed", "mark_existing_read": True},
+            )
+        ).structured_content
+        await client.call_tool("fetch_feed", {"subscription_id": sub["id"]})
+        status = (await client.call_tool("server_status")).structured_content
+        stored = (await client.call_tool("list_subscriptions")).structured_content["subscriptions"][0]
+
+    assert status["reading"]["pending"] == 0
+    assert status["database"]["read"] == 3
+    assert stored["mark_existing_read"] is False  # the flag clears after the first fetch
+
+
+@pytest.mark.asyncio
+async def test_without_the_flag_a_new_feed_keeps_its_backlog(tmp_path, monkeypatch):
+    _baseline_fetch(monkeypatch)
+    settings = _settings(tmp_path)
+    async with Client(server_module.create_server(settings)) as client:
+        sub = (
+            await client.call_tool("add_subscription", {"url": "https://new.example/feed"})
+        ).structured_content
+        await client.call_tool("fetch_feed", {"subscription_id": sub["id"]})
+        status = (await client.call_tool("server_status")).structured_content
+
+    assert status["reading"]["pending"] == 3
+    assert status["database"]["read"] == 0
+
+
 @pytest.mark.asyncio
 async def test_replay_digest_does_not_reoffer_the_same_entry_forever(tmp_path):
     """A replay must move the delivery stamp, or the entry replays every call."""

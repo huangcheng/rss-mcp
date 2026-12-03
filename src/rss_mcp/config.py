@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from rss_mcp import __version__
@@ -34,6 +34,23 @@ def _bool_env(name: str) -> bool:
     return (os.environ.get(name) or "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _token_tools_env(name: str) -> dict[str, tuple[str, ...]]:
+    """Per-token tool allowlists keyed by the token's 12-character fingerprint
+    (the same `rss-mcp-<hash>` id the server logs and reports).
+
+    `RSS_MCP_TOKEN_TOOLS="7e35aaaea6b8=list_subscriptions,fetch_feed;..."`
+    """
+    mapping: dict[str, tuple[str, ...]] = {}
+    for entry in (os.environ.get(name) or "").split(";"):
+        fingerprint, sep, tools = entry.strip().partition("=")
+        if not sep:
+            continue
+        allowed = tuple(tool.strip() for tool in tools.split(",") if tool.strip())
+        if fingerprint.strip() and allowed:
+            mapping[fingerprint.strip().lower()] = allowed
+    return mapping
+
+
 @dataclass(frozen=True)
 class Settings:
     db_path: Path
@@ -57,6 +74,11 @@ class Settings:
     # Serve streamable-HTTP without a bearer token on a non-loopback bind.
     # Only for deployments fronted by an authenticating proxy.
     allow_unauth: bool = False
+    # Optional per-token tool allowlists, keyed by token fingerprint.
+    token_tools: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    # Ceiling on the refresh interval a feed may request through its own ttl
+    # hint (minutes). 0 disables the clamp.
+    max_ttl_minutes: int = 10080
 
     def tokens(self) -> list[str]:
         combined = list(self.auth_tokens)
@@ -108,4 +130,6 @@ def load_settings() -> Settings:
         metrics_token=(os.environ.get("RSS_MCP_METRICS_TOKEN") or "").strip() or None,
         blocked_tags=_tag_list_env("RSS_MCP_BLOCKED_TAGS"),
         allow_unauth=_bool_env("RSS_MCP_ALLOW_UNAUTH"),
+        token_tools=_token_tools_env("RSS_MCP_TOKEN_TOOLS"),
+        max_ttl_minutes=_int_env("RSS_MCP_MAX_TTL_MINUTES", 10080),
     )

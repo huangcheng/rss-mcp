@@ -115,6 +115,11 @@
               ],
               "default": null,
               "title": "Fetch Interval"
+            },
+            "mark_existing_read": {
+              "default": false,
+              "title": "Mark Existing Read",
+              "type": "boolean"
             }
           },
           "required": [
@@ -765,6 +770,11 @@
             "opml": {
               "title": "Opml",
               "type": "string"
+            },
+            "mark_existing_read": {
+              "default": false,
+              "title": "Mark Existing Read",
+              "type": "boolean"
             }
           },
           "required": [
@@ -837,7 +847,9 @@
     "RSS_MCP_METRICS_TOKEN",
     "RSS_MCP_LOG_FORMAT",
     "RSS_MCP_BLOCKED_TAGS",
-    "RSS_MCP_ALLOW_UNAUTH"
+    "RSS_MCP_ALLOW_UNAUTH",
+    "RSS_MCP_TOKEN_TOOLS",
+    "RSS_MCP_MAX_TTL_MINUTES"
   ],
   "metrics": [
     "rss_mcp_up",

@@ -28,6 +28,9 @@ IDLE_TRANSACTION_WARN_SECONDS = 300
 # A reading library that has not completed a single fetch in a day is stuck,
 # whatever the driver is supposed to be doing.
 FETCH_STALE_SECONDS = 24 * 3600
+# An enabled, error-free feed that has not fetched in this long is almost
+# certainly being vetoed by its own ttl/skipHours/skipDays hints.
+FEED_VETO_STALE_SECONDS = 7 * 24 * 3600
 
 _TS_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
@@ -45,10 +48,25 @@ def format_timestamp(value: datetime) -> str:
     return value.astimezone(timezone.utc).strftime(_TS_FORMAT)
 
 
-def feed_health(subscriptions: list[Subscription]) -> dict[str, int]:
-    """Mutually exclusive feed buckets; every feed lands in exactly one."""
-    buckets = {"ok": 0, "failing": 0, "disabled": 0, "muted": 0, "never_fetched": 0}
+def feed_health(
+    subscriptions: list[Subscription], now: datetime | None = None
+) -> dict[str, int]:
+    """Mutually exclusive feed buckets; every feed lands in exactly one.
+
+    `stale` is an enabled, error-free feed that has not fetched in days — the
+    shape a feed-driven ttl/skipHours/skipDays veto leaves behind.
+    """
+    now = now or datetime.now(timezone.utc)
+    buckets = {
+        "ok": 0,
+        "failing": 0,
+        "disabled": 0,
+        "muted": 0,
+        "never_fetched": 0,
+        "stale": 0,
+    }
     for sub in subscriptions:
+        age = _age_seconds(now, sub.last_fetched_at)
         if sub.disabled:
             buckets["disabled"] += 1
         elif sub.last_error:
@@ -57,6 +75,8 @@ def feed_health(subscriptions: list[Subscription]) -> dict[str, int]:
             buckets["muted"] += 1
         elif not sub.last_fetched_at:
             buckets["never_fetched"] += 1
+        elif age is not None and age > FEED_VETO_STALE_SECONDS:
+            buckets["stale"] += 1
         else:
             buckets["ok"] += 1
     return buckets
@@ -111,6 +131,12 @@ def _warnings(
     db_health: dict[str, int] | None = None,
 ) -> list[str]:
     warnings: list[str] = []
+    if health.get("stale"):
+        warnings.append(
+            f"{health['stale']} enabled feed(s) have not fetched in "
+            f"{FEED_VETO_STALE_SECONDS // 86400}d; a feed ttl or skipHours/skipDays "
+            "window may be vetoing refresh (see stale_feeds)"
+        )
     if db_health and db_health["oldest_idle_seconds"] > IDLE_TRANSACTION_WARN_SECONDS:
         warnings.append(
             f"{db_health['idle_in_transaction']} database connection(s) idle in "
@@ -182,10 +208,29 @@ def reading_state(store: Store, subscriptions: list[Subscription], *, now: datet
     delivered_24h = store.delivered_since(
         (now - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
     )
+    # The reading loop's problem area: which feeds keep the queue deep.
+    top = sorted(
+        (
+            (sub, pending_by_subscription.get(sub.id, 0))
+            for sub in subscriptions
+            if not sub.muted and pending_by_subscription.get(sub.id, 0)
+        ),
+        key=lambda item: (-item[1], item[0].id),
+    )[:10]
     return {
         "pending": pending,
         "delivered_24h": delivered_24h,
         "by_tag": dict(sorted(by_tag.items(), key=lambda item: -item[1])),
+        "top_unread": [
+            {
+                "subscription_id": sub.id,
+                "title": sub.title,
+                "host": urlsplit(sub.url).hostname or sub.url,
+                "unread": count,
+                "failing": bool(sub.last_error),
+            }
+            for sub, count in top
+        ],
     }
 
 
@@ -203,7 +248,7 @@ def status_payload(
         for sub in store.list_subscriptions()
         if not set(settings.blocked_tags).intersection(sub.tags)
     ]
-    health = feed_health(subscriptions)
+    health = feed_health(subscriptions, now)
     health["total"] = len(subscriptions)
     # "Empty" means the last parsed fetch accepted zero items. Counting cached
     # rows instead would flag healthy low-volume feeds as soon as retention
@@ -233,6 +278,22 @@ def status_payload(
     ]
     # Auto-disabled first (they carry an error), then by failure count.
     failing.sort(key=lambda row: (not row["last_error"], -(row["failure_count"] or 0)))
+    stale = [
+        {
+            "subscription_id": sub.id,
+            "title": sub.title,
+            "host": urlsplit(sub.url).hostname or sub.url,
+            "last_fetched_at": sub.last_fetched_at,
+            "ttl_minutes": sub.ttl,
+        }
+        for sub in subscriptions
+        if not sub.disabled
+        and not sub.last_error
+        and not sub.muted
+        and sub.last_fetched_at
+        and (_age_seconds(now, sub.last_fetched_at) or 0) > FEED_VETO_STALE_SECONDS
+    ]
+    stale.sort(key=lambda row: row["last_fetched_at"] or "")
     db_health = store.lock_stats()
     return {
         "version": __version__,
@@ -242,6 +303,7 @@ def status_payload(
             "subscriptions": counts["subscriptions"],
             "entries": counts["entries"],
             "unread": counts["entries_unread"],
+            "read": counts["entries_read"],
             "starred": counts["entries_starred"],
             "filtered": counts["entries_filtered"],
             "held": counts["entries_held"],
@@ -267,6 +329,7 @@ def status_payload(
         "database_health": db_health,
         "reading": reading_state(store, subscriptions, now=now),
         "failing_feeds": failing[:10],
+        "stale_feeds": stale[:10],
         "warnings": _warnings(
             settings,
             subscriptions,

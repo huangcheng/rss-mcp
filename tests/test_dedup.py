@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -451,4 +452,43 @@ def test_delivering_an_article_records_its_shadowed_copies_too(tmp_path: Path):
     assert store.record_deliveries([keeper.id]) == 2
     delivered = {row["entry_id"] for row in conn.execute("SELECT entry_id FROM digest_deliveries")}
     assert delivered == {keeper.id, copy.id}
+    conn.close()
+
+
+def test_feed_dates_are_only_trusted_up_to_the_fetch_time(tmp_path: Path):
+    """A far-future pubDate must not make an entry immortal, and a copy dated
+    forty days ahead must not escape the dedup window."""
+    conn = connect(tmp_path / "dedup.db")
+    init_db(conn)
+    store = Store(conn)
+    a = store.add_subscription("https://a.example/feed.xml")
+    b = store.add_subscription("https://b.example/feed.xml")
+    now = datetime.now(timezone.utc)
+    stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    future = (now + timedelta(days=40)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    store.upsert_entries(
+        a.id,
+        [
+            EntryInput(guid="archived", url="https://x.example/archived", title="Archived",
+                       published_at=future),
+            EntryInput(guid="a1", url="https://x.example/shared", title="Shared story",
+                       published_at=stamp),
+        ],
+    )
+    store.upsert_entries(
+        b.id, [EntryInput(guid="b1", url="https://x.example/shared", title="Shared story",
+                          published_at=future)],
+    )
+
+    # The future-dated copy still collapses onto the earlier one.
+    assert _own_copy(store, b.id).duplicate_of is not None
+
+    # Retention: a 30-day cutoff spares it (it acts as if fetched now)...
+    old = (now - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert store.prune_entries(old) == 0
+    # ...and a cutoff after the fetch removes it: it is not immortal.
+    ahead = (now + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert store.prune_entries(ahead) == 3
+    assert store.list_entries(limit=10) == []
     conn.close()
